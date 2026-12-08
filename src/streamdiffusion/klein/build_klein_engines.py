@@ -1,4 +1,4 @@
-"""Build FLUX.2-klein-4B TRT engines from the exported ONNX.
+"""Build FLUX.2-klein TRT engines from the exported ONNX.
 
 bf16 engines for the correctness gate; the transformer also gets an FP8 build path (--fp8) once bf16
 validates. Dynamic shape profiles: batch 1, Lp in [LP, 2*LP] (single latent .. +ref tokens),
@@ -65,7 +65,7 @@ def build(onnx_path, engine_path, profiles, bf16=True, fp8=False, workspace_gb=1
     _apply_hw_compat(config)  # KLEIN_HW_COMPAT env: none|ampere_plus|same_cc (portable engines)
     # strongly-typed network: dtypes come from the ONNX graph; bf16/fp8 are intrinsic.
     profile = builder.create_optimization_profile()
-    for name, (mn, opt, mx) in profiles.items():
+    for name, (mn, opt, mx) in (profiles(network) if callable(profiles) else profiles).items():
         profile.set_shape(name, mn, opt, mx)
     config.add_optimization_profile(profile)
 
@@ -78,23 +78,24 @@ def build(onnx_path, engine_path, profiles, bf16=True, fp8=False, workspace_gb=1
     print(f"WROTE {engine_path}  ({os.path.getsize(engine_path)/1e6:.0f} MB)")
 
 
-def build_transformer():
-    # Lp: LP (single img) .. 2*LP (latent + 1 ref token block). Lt fixed.
-    # opt=2*LP tunes the engine for the STREAMING ref-edit path (latent + ref), which is the
-    # real-time use-case; single-image (LP) still works (it's within min..max). The previously
-    # DEPLOYED transformer_bf16.plan was static-720 (built by an earlier path) and could NOT run the
-    # 1440-token ref path -> bf16-quality streaming was blocked. This rebuild fixes that.
-    profiles = {
+def transformer_profile(network):
+    # Use the ONNX context width: 3 x Qwen hidden size, not a property of the resolution.
+    inputs = {network.get_input(i).name: network.get_input(i) for i in range(network.num_inputs)}
+    context_dim = inputs["encoder_hidden_states"].shape[-1]
+    if context_dim <= 0:
+        raise ValueError("encoder_hidden_states needs a static context width")
+    return {
         "hidden_states": ((1, LP, 128), (1, 2 * LP, 128), (1, 2 * LP, 128)),
-        "encoder_hidden_states": ((1, LT, 7680), (1, LT, 7680), (1, LT, 7680)),
+        "encoder_hidden_states": ((1, LT, context_dim),) * 3,
         "timestep": ((1,), (1,), (1,)),
         "img_ids": ((1, LP, 4), (1, 2 * LP, 4), (1, 2 * LP, 4)),
         "txt_ids": ((1, LT, 4), (1, LT, 4), (1, LT, 4)),
     }
-    # Build from the dynamic-seq-FIXED ONNX (fix_klein_dynamic_seq.py rewrote the 50 baked
-    # Constant(Lp+Lt) RoPE-reshape literals -> 0). Without this the engine comes out static despite
-    # this profile, because TRT back-solves the baked Lp+Lt and pins Lp.
-    build(ONNX / "transformer_dynseq/model.onnx", ENG / "transformer_bf16.plan", profiles, workspace_gb=14)
+
+
+def build_transformer():
+    build(ONNX / "transformer_dynseq/model.onnx", ENG / "transformer_bf16.plan",
+          transformer_profile, workspace_gb=14)
 
 
 def build_qwen():

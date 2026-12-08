@@ -149,7 +149,7 @@ def main():
     m = Flux2Transformer2DModel.from_pretrained(KLEIN, subfolder="transformer", torch_dtype=DT).to(DEV).eval()
     w = TransformerWrapper(m).eval()
 
-    ehs = torch.from_numpy(gnp("005_textencode__encoder_hidden_states_7680")).to(DEV, DT)
+    ehs = torch.from_numpy(gnp(f"005_textencode__encoder_hidden_states_{m.config.joint_attention_dim}")).to(DEV, DT)
     img_ids = torch.from_numpy(gnp("031_ids__img_ids")).to(DEV, torch.float32)
     txt_ids = torch.from_numpy(gnp("030_ids__txt_ids")).to(DEV, torch.float32)
     sigmas = gnp("032_ids__timesteps_per_step")
@@ -158,8 +158,16 @@ def main():
         in_h = torch.from_numpy(gnp(f"11{step}_transformer__in_hidden_step{step}")).to(DEV, DT)
         ts = torch.tensor([sigmas[step]], dtype=torch.float32, device=DEV)
         calib_inputs.append((in_h, ehs, ts, img_ids, txt_ids))
+    if (Path(GOLD) / "ref_hidden.npy").is_file():
+        ref_hidden = torch.from_numpy(gnp("ref_hidden")).to(DEV, DT)
+        ref_ids = torch.from_numpy(gnp("ref_img_ids")).to(DEV, torch.float32)
+        calib_inputs.append((ref_hidden, ehs, calib_inputs[0][2], ref_ids, txt_ids))
+        import json
+        meta = json.loads((Path(GOLD) / "calib.json").read_text())
+        if not meta["is_distilled"]:
+            neg = torch.from_numpy(gnp("neg_ehs")).to(DEV, DT)
+            calib_inputs.append((ref_hidden, neg, calib_inputs[0][2], ref_ids, txt_ids))
     # widen amax range with a few extra timesteps along the trajectory + a noise-scale variation
-    rng = np.random.default_rng(52)
     for tval in (0.95, 0.65, 0.35):
         in_h = torch.from_numpy(gnp("110_transformer__in_hidden_step0")).to(DEV, DT)
         in_h = in_h + 0.05 * torch.randn_like(in_h)
@@ -201,8 +209,9 @@ def main():
     path = OUT / "model.onnx"
     print("exporting FP8 ONNX...")
     hs = calib_inputs[0][0]
+    trace_lp = int(_os.environ.get("KLEIN_TRACE_LP", hs.shape[1]))
     torch.onnx.export(
-        w, (hs, ehs, calib_inputs[0][2], img_ids, txt_ids), str(path),
+        w, (hs[:, :trace_lp], ehs, calib_inputs[0][2], img_ids[:, :trace_lp], txt_ids), str(path),
         input_names=["hidden_states", "encoder_hidden_states", "timestep", "img_ids", "txt_ids"],
         output_names=["velocity"],
         dynamic_axes={

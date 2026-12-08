@@ -18,7 +18,8 @@ COMPLEX128 = 15
 COMPLEX64 = 14
 FLOAT = TensorProto.FLOAT
 
-m = onnx.load(SRC, load_external_data=True)
+# Keep the original shard references (DST lives beside SRC); the 8B encoder exceeds 16 GB.
+m = onnx.load(SRC, load_external_data=False)
 g = m.graph
 
 n_cast = 0
@@ -29,11 +30,12 @@ for node in g.node:
                 a.i = TensorProto.BFLOAT16
                 n_cast += 1
 
-n_init = 0
 for init in g.initializer:
     if init.data_type in (COMPLEX128, COMPLEX64):
-        init.data_type = FLOAT
-        n_init += 1
+        arr = onnx.numpy_helper.to_array(init, base_dir=_os.path.dirname(SRC))
+        if arr.imag.any():
+            raise ValueError(f"unexpected non-real initializer {init.name}")
+        init.CopyFrom(onnx.numpy_helper.from_array(arr.real.astype("float32"), name=init.name))
 
 # also fix any value_info / io tensor types
 def fix_vi(vis):
@@ -46,7 +48,6 @@ def fix_vi(vis):
 
 n_vi = fix_vi(g.value_info) + fix_vi(g.input) + fix_vi(g.output)
 
-print(f"rewrote {n_cast} complex casts, {n_init} complex initializers, {n_vi} value_infos")
-onnx.save(m, DST, save_as_external_data=True, all_tensors_to_one_file=True,
-          location="model_fixed.onnx_data")
+print(f"rewrote {n_cast} complex casts, {n_vi} value_infos")
+onnx.save(m, DST)
 print("saved", DST)

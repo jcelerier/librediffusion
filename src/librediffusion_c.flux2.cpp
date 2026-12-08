@@ -1,4 +1,4 @@
-/** FLUX.2-klein-4B C-API implementation (with streaming). */
+/** FLUX.2-klein C-API implementation (with streaming). */
 #include "librediffusion.flux2.hpp"
 #include "device_guard.hpp"
 #include "librediffusion_c.h"
@@ -10,6 +10,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -32,6 +33,12 @@ struct CudaFreeGuard
   CudaFreeGuard(const CudaFreeGuard&) = delete;
   CudaFreeGuard& operator=(const CudaFreeGuard&) = delete;
 };
+
+void check_cuda(cudaError_t e)
+{
+  if(e == cudaErrorMemoryAllocation) throw std::bad_alloc();
+  if(e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+}
 }
 
 struct librediffusion_flux2
@@ -82,6 +89,11 @@ void librediffusion_flux2_destroy(librediffusion_flux2_handle h)
     return;
   DeviceGuard guard{h->device};
   delete h;
+}
+
+int librediffusion_flux2_text_width(librediffusion_flux2_handle h)
+{
+  return h ? h->pipe->text_width() : 0;
 }
 
 librediffusion_error_t librediffusion_flux2_encode_text(
@@ -218,7 +230,8 @@ librediffusion_error_t librediffusion_flux2_txt2img_ref(
 struct librediffusion_flux2_stream
 {
   std::unique_ptr<Flux2Pipeline> pipe;
-  int Th = 36, Tw = 20, Lt = 512, num_steps = 2;
+  static constexpr int Lt = 512;
+  int Th = 36, Tw = 20, num_steps = 2;
   unsigned long long seed = 52ull;
 
   // Owned NON-default CUDA stream. Using stream 0 (the legacy default) implicitly serializes against
@@ -232,21 +245,54 @@ struct librediffusion_flux2_stream
   float* img_ids = nullptr;     // [Lp,4] fp32  (noisy-latent ids, fixed)
   float* txt_ids = nullptr;     // [Lt,4] fp32  (fixed)
   __nv_bfloat16* init_noise = nullptr;   // [Lp,128] bf16 fixed-seed pure noise
-  __nv_bfloat16* ehs = nullptr;          // [Lt,7680] bf16 CACHED encoder output
+  struct Prompt
+  {
+    __nv_bfloat16* ehs{};   // [Lt, pipe->text_width()] bf16; negative allocated only for CFG
+    std::string text;
+    bool valid{};
+  };
+  Prompt positive, negative;
+  int64_t* token_inputs{}; // [2,Lt] ids followed by mask; reused for both prompts
+  float guidance_scale{1.f};
   // per-frame reference scratch
   __nv_bfloat16* ref_tokens = nullptr;   // [Lp,128] bf16
   float* ref_ids = nullptr;              // [Lp,4] fp32
   unsigned char* in_rgba_dev = nullptr;  // [H*W*4]
   unsigned char* out_rgba_dev = nullptr; // [H*W*4]
 
-  bool have_prompt = false;
-  std::string cur_prompt;
   bool have_reference = false;  // ref_tokens/ref_ids are valid (set via set_reference)
   float strength = 1.0f;        // img2img strength (1=edit-from-noise; <1 preserves more reference)
   std::vector<float> schedule;  // explicit FlowMatch sigma list (native scale). empty -> num_steps+strength.
   float* mask_dev = nullptr;    // inpaint mask, device [Lp] (1=regenerate, 0=keep)
   bool have_mask = false;       // mask_dev holds a valid inpaint mask
   int device = 0;
+
+  ~librediffusion_flux2_stream()
+  {
+    cudaFree(bn_mean); cudaFree(bn_std); cudaFree(img_ids); cudaFree(txt_ids);
+    cudaFree(init_noise); cudaFree(ref_tokens); cudaFree(ref_ids); cudaFree(mask_dev);
+    cudaFree(in_rgba_dev); cudaFree(out_rgba_dev);
+    cudaFree(positive.ehs); cudaFree(negative.ehs); cudaFree(token_inputs);
+    if(stream) cudaStreamDestroy(stream);
+  }
+
+  int encode_prompt(Prompt& cache, const char* text)
+  {
+    if(cache.valid && cache.text == text) return 0;
+    DeviceGuard guard{device};
+    cache.valid = false;
+    int64_t inputs[2 * Lt];
+    const int n = qwen_tokenizer_encode_chat(text, Lt, inputs, inputs + Lt);
+    if(n < 0) throw std::runtime_error("failed to tokenize Klein prompt");
+    if(!cache.ehs)
+      check_cuda(cudaMalloc(&cache.ehs, size_t(Lt) * pipe->text_width() * sizeof(*cache.ehs)));
+    check_cuda(cudaMemcpyAsync(token_inputs, inputs, sizeof(inputs), cudaMemcpyHostToDevice, stream));
+    pipe->encode_text(token_inputs, token_inputs + Lt, cache.ehs, Lt, stream);
+    check_cuda(cudaStreamSynchronize(stream));
+    cache.text = text;
+    cache.valid = true;
+    return n;
+  }
 };
 
 extern "C" {
@@ -281,7 +327,7 @@ librediffusion_flux2_stream_handle librediffusion_flux2_stream_create(
     p.vae_decoder = vae_decoder_engine ? vae_decoder_engine : "";
     p.vae_encoder = vae_encoder_engine;
 
-    auto* s = new librediffusion_flux2_stream;
+    auto s = std::make_unique<librediffusion_flux2_stream>();
     s->device = dev;
     s->pipe = std::make_unique<Flux2Pipeline>(p);
     s->Th = Th; s->Tw = Tw; s->seed = seed;
@@ -292,30 +338,30 @@ librediffusion_flux2_stream_handle librediffusion_flux2_stream_create(
       int lo = 0, hi = 0;
       cudaDeviceGetStreamPriorityRange(&lo, &hi); // lo = numerically-largest (lowest) priority
       if(cudaStreamCreateWithPriority(&s->stream, cudaStreamNonBlocking, lo) != cudaSuccess)
-        cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking);
+        check_cuda(cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking));
     }
     const int Lp = Th * Tw;
     const int H = Th * 2 * 8, W = Tw * 2 * 8;
 
-    cudaMalloc(&s->bn_mean, 128 * sizeof(float));
-    cudaMalloc(&s->bn_std, 128 * sizeof(float));
-    cudaMalloc(&s->img_ids, (long)Lp * 4 * sizeof(float));
-    cudaMalloc(&s->txt_ids, (long)s->Lt * 4 * sizeof(float));
-    cudaMalloc(&s->init_noise, (long)Lp * 128 * sizeof(__nv_bfloat16));
-    cudaMalloc(&s->ehs, (long)s->Lt * 7680 * sizeof(__nv_bfloat16));
-    cudaMalloc(&s->ref_tokens, (long)Lp * 128 * sizeof(__nv_bfloat16));
-    cudaMalloc(&s->ref_ids, (long)Lp * 4 * sizeof(float));
-    cudaMalloc(&s->in_rgba_dev, (long)H * W * 4);
-    cudaMalloc(&s->out_rgba_dev, (long)H * W * 4);
-    cudaMalloc(&s->mask_dev, (long)Lp * sizeof(float));  // inpaint mask, one value per token
+    check_cuda(cudaMalloc(&s->bn_mean, 128 * sizeof(float)));
+    check_cuda(cudaMalloc(&s->bn_std, 128 * sizeof(float)));
+    check_cuda(cudaMalloc(&s->img_ids, (long)Lp * 4 * sizeof(float)));
+    check_cuda(cudaMalloc(&s->txt_ids, (long)s->Lt * 4 * sizeof(float)));
+    check_cuda(cudaMalloc(&s->init_noise, (long)Lp * 128 * sizeof(__nv_bfloat16)));
+    check_cuda(cudaMalloc(&s->token_inputs, 2 * s->Lt * sizeof(int64_t)));
+    check_cuda(cudaMalloc(&s->ref_tokens, (long)Lp * 128 * sizeof(__nv_bfloat16)));
+    check_cuda(cudaMalloc(&s->ref_ids, (long)Lp * 4 * sizeof(float)));
+    check_cuda(cudaMalloc(&s->in_rgba_dev, (long)H * W * 4));
+    check_cuda(cudaMalloc(&s->out_rgba_dev, (long)H * W * 4));
+    check_cuda(cudaMalloc(&s->mask_dev, (long)Lp * sizeof(float)));
 
     // fixed ids + fixed-seed pure noise (built once; never reseeded per frame)
     launch_klein_img_ids(s->img_ids, Th, Tw, s->stream);
     launch_klein_txt_ids(s->txt_ids, s->Lt, s->stream);
     launch_klein_randn_bf16(s->init_noise, s->seed, (long)Lp * 128, s->stream);
-    cudaStreamSynchronize(s->stream);
+    check_cuda(cudaStreamSynchronize(s->stream));
     set_create_error(LIBREDIFFUSION_SUCCESS);
-    return s;
+    return s.release();
   }
   catch(const std::exception& e)
   {
@@ -331,12 +377,6 @@ void librediffusion_flux2_stream_destroy(librediffusion_flux2_stream_handle s)
   if(!s)
     return;
   DeviceGuard guard{s->device};
-  if(!s) return;
-  cudaFree(s->bn_mean); cudaFree(s->bn_std); cudaFree(s->img_ids); cudaFree(s->txt_ids);
-  cudaFree(s->init_noise); cudaFree(s->ehs); cudaFree(s->ref_tokens); cudaFree(s->ref_ids);
-  cudaFree(s->mask_dev);
-  cudaFree(s->in_rgba_dev); cudaFree(s->out_rgba_dev);
-  if(s->stream) cudaStreamDestroy(s->stream);
   delete s;
 }
 
@@ -413,31 +453,38 @@ librediffusion_flux2_stream_set_bn(
 int librediffusion_flux2_stream_set_prompt(librediffusion_flux2_stream_handle s, const char* prompt)
 {
   if(!s || !prompt) return -1;
-  if(s->have_prompt && s->cur_prompt == prompt) return 0; // unchanged -> reuse cached embeds
   try
   {
-    std::vector<int64_t> ids(s->Lt), mask(s->Lt);
-    int n = qwen_tokenizer_encode_chat(prompt, s->Lt, ids.data(), mask.data());
-    if(n < 0) return -1;
-
-    CudaFreeGuard g;
-    int64_t *d_ids = nullptr, *d_mask = nullptr;
-    cudaMalloc(&d_ids, (long)s->Lt * 8);  g.add(d_ids);
-    cudaMalloc(&d_mask, (long)s->Lt * 8); g.add(d_mask);
-    cudaMemcpy(d_ids, ids.data(), (long)s->Lt * 8, cudaMemcpyHostToDevice);
-    cudaMemcpy(d_mask, mask.data(), (long)s->Lt * 8, cudaMemcpyHostToDevice);
-    s->pipe->encode_text(d_ids, d_mask, s->ehs, s->Lt, s->stream);  // CACHED in s->ehs
-    cudaStreamSynchronize(s->stream);
-
-    s->cur_prompt = prompt;
-    s->have_prompt = true;
-    return n;
+    return s->encode_prompt(s->positive, prompt);
   }
   catch(const std::exception& e)
   {
     librediffusion::drain_cuda_error();
     fprintf(stderr, "stream_set_prompt failed: %s\n", e.what());
     return -1;
+  }
+}
+
+librediffusion_error_t librediffusion_flux2_stream_set_guidance(
+    librediffusion_flux2_stream_handle s, float guidance_scale, const char* negative_prompt)
+{
+  if(!s || !std::isfinite(guidance_scale) || guidance_scale < 1.f)
+    return LIBREDIFFUSION_ERROR_INVALID_ARGUMENT;
+  try
+  {
+    if(guidance_scale > 1.f)
+    {
+      s->encode_prompt(s->negative, negative_prompt ? negative_prompt : "");
+    }
+    s->guidance_scale = guidance_scale;
+    return LIBREDIFFUSION_SUCCESS;
+  }
+  catch(const std::exception& e)
+  {
+    librediffusion::drain_cuda_error();
+    fprintf(stderr, "stream_set_guidance failed: %s\n", e.what());
+    return dynamic_cast<const std::bad_alloc*>(&e) ? LIBREDIFFUSION_ERROR_OUT_OF_MEMORY
+                                                   : LIBREDIFFUSION_ERROR_INTERNAL;
   }
 }
 
@@ -454,15 +501,12 @@ librediffusion_error_t librediffusion_flux2_stream_set_reference(
     const int Th = s->Th, Tw = s->Tw;
     const int H = Th * 2 * 8, W = Tw * 2 * 8;
     cudaStream_t stream = s->stream;
-    cudaMemcpyAsync(s->in_rgba_dev, input_rgba, (long)H * W * 4, cudaMemcpyHostToDevice, stream);
+    s->have_reference = false;
+    check_cuda(cudaMemcpyAsync(s->in_rgba_dev, input_rgba, (long)H * W * 4, cudaMemcpyHostToDevice, stream));
     // VAE-encode reference frame -> reference tokens + reference ids (T offset = 10 for image 0)
     s->pipe->encode_reference(
         s->in_rgba_dev, s->bn_mean, s->bn_std, Th, Tw, 10.0f, s->ref_tokens, s->ref_ids, stream);
-    cudaStreamSynchronize(stream);
     s->have_reference = true;
-    static int enc_count = 0;
-    if((++enc_count % 64) == 1)
-      fprintf(stderr, "flux2: encode_reference (count=%d)\n", enc_count);
     return LIBREDIFFUSION_SUCCESS;
   }
   catch(const std::exception& e)
@@ -479,7 +523,8 @@ librediffusion_error_t librediffusion_flux2_stream_frame_cached(
 {
   if(!s || !output_rgba) return LIBREDIFFUSION_ERROR_INVALID_ARGUMENT;
   DeviceGuard guard{s->device};
-  if(!s->have_prompt || !s->have_reference) return LIBREDIFFUSION_ERROR_INVALID_ARGUMENT;
+  if(!s->positive.valid || !s->have_reference || (s->guidance_scale > 1.f && !s->negative.valid))
+    return LIBREDIFFUSION_ERROR_INVALID_ARGUMENT;
   try
   {
     const int Th = s->Th, Tw = s->Tw, Lp = Th * Tw;
@@ -487,15 +532,16 @@ librediffusion_error_t librediffusion_flux2_stream_frame_cached(
     cudaStream_t stream = s->stream;
     // denoise from fixed-seed pure noise + cached encoder embeds + CACHED reference tokens
     s->pipe->denoise_decode_ref(
-        s->init_noise, s->ref_tokens, s->ehs, s->img_ids, s->ref_ids, s->txt_ids,
+        s->init_noise, s->ref_tokens, s->positive.ehs, s->img_ids, s->ref_ids, s->txt_ids,
         s->bn_mean, s->bn_std, Lp, s->Lt, Th, Tw, s->num_steps, s->out_rgba_dev, nullptr, stream,
         s->strength, s->schedule.empty() ? nullptr : s->schedule.data(), (int)s->schedule.size(),
-        s->have_mask ? s->mask_dev : nullptr);
+        s->have_mask ? s->mask_dev : nullptr,
+        s->guidance_scale > 1.f ? s->negative.ehs : nullptr, s->guidance_scale);
     // out_rgba_dev is produced on s->stream (non-blocking). The D->H copy must wait for it: async
     // on the SAME stream + sync that stream (a default-stream cudaMemcpy would NOT order against a
     // non-blocking stream -> stale read).
-    cudaMemcpyAsync(output_rgba, s->out_rgba_dev, (long)H * W * 4, cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    check_cuda(cudaMemcpyAsync(output_rgba, s->out_rgba_dev, (long)H * W * 4, cudaMemcpyDeviceToHost, stream));
+    check_cuda(cudaStreamSynchronize(stream));
     return LIBREDIFFUSION_SUCCESS;
   }
   catch(const std::exception& e)
@@ -511,38 +557,9 @@ librediffusion_error_t librediffusion_flux2_stream_frame(
     unsigned char* output_rgba)
 {
   if(!s || !input_rgba || !output_rgba) return LIBREDIFFUSION_ERROR_INVALID_ARGUMENT;
-  DeviceGuard guard{s->device};
-  if(!s->have_prompt) return LIBREDIFFUSION_ERROR_INVALID_ARGUMENT;
-  try
-  {
-    const int Th = s->Th, Tw = s->Tw, Lp = Th * Tw;
-    const int H = Th * 2 * 8, W = Tw * 2 * 8;
-    cudaStream_t stream = s->stream;
-
-    cudaMemcpyAsync(s->in_rgba_dev, input_rgba, (long)H * W * 4, cudaMemcpyHostToDevice, stream);
-
-    // VAE-encode reference frame -> reference tokens + reference ids (T offset = 10 for image 0)
-    s->pipe->encode_reference(
-        s->in_rgba_dev, s->bn_mean, s->bn_std, Th, Tw, 10.0f, s->ref_tokens, s->ref_ids, stream);
-
-    // denoise from fixed-seed pure noise + cached encoder embeds + reference tokens
-    s->pipe->denoise_decode_ref(
-        s->init_noise, s->ref_tokens, s->ehs, s->img_ids, s->ref_ids, s->txt_ids,
-        s->bn_mean, s->bn_std, Lp, s->Lt, Th, Tw, s->num_steps, s->out_rgba_dev, nullptr, stream,
-        s->strength, s->schedule.empty() ? nullptr : s->schedule.data(), (int)s->schedule.size(),
-        s->have_mask ? s->mask_dev : nullptr);
-
-    // D->H copy must wait for the non-blocking stream (see frame_cached note).
-    cudaMemcpyAsync(output_rgba, s->out_rgba_dev, (long)H * W * 4, cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
-    return LIBREDIFFUSION_SUCCESS;
-  }
-  catch(const std::exception& e)
-  {
-    librediffusion::drain_cuda_error();
-    fprintf(stderr, "stream_frame failed: %s\n", e.what());
-    return LIBREDIFFUSION_ERROR_INTERNAL;
-  }
+  if(!s->positive.valid) return LIBREDIFFUSION_ERROR_INVALID_ARGUMENT;
+  auto err = librediffusion_flux2_stream_set_reference(s, input_rgba);
+  return err == LIBREDIFFUSION_SUCCESS ? librediffusion_flux2_stream_frame_cached(s, output_rgba) : err;
 }
 
 void librediffusion_flux2_stream_dims(librediffusion_flux2_stream_handle s, int* H, int* W)

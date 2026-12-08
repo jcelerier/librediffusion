@@ -108,15 +108,14 @@ train-lora.py --type img2img-turbo --model edge_to_image --min-resolution 512 --
 train-lora.py --type img2img-turbo --model sketch_to_image_stochastic --min-resolution 512 --max-resolution 512 --output engines/img2img-turbo-sketch
 ```
 
-### FLUX.2-klein-4B (`--type klein`)
+### FLUX.2-klein (`--type klein`)
 
-Download the weights first; the single-file `.safetensors` is a second copy of the same transformer
-that this export does not read, so excluding it saves 7.3 GB of the 23 GB:
+Pass a Diffusers snapshot directory or the exact Hub model ID. The Hub path downloads the
+Diffusers components, not the redundant single-file checkpoint. Examples for distilled 4B:
 
 ```bash
-hf download black-forest-labs/FLUX.2-klein-4B --exclude flux-2-klein-4b.safetensors
 train-lora.py --type klein --model black-forest-labs/FLUX.2-klein-4B --output engines/klein
-# klein at a non-square geometry needs its own VAE pair; transformer/qwen/rife are geometry-agnostic and can be reused
+# A different geometry needs a matching VAE pair and transformer token profile.
 train-lora.py --type klein --model black-forest-labs/FLUX.2-klein-4B --opt-width 576 --opt-height 320 --output engines/klein-landscape
 # klein + a LoRA (fused into a transformer-only copy of the model next to the bundle, then exported
 # from it, FP8 calibration included). SANA-Sprint makes 1 step usable (Timesteps "1.0"):
@@ -124,14 +123,14 @@ train-lora.py --type klein --model black-forest-labs/FLUX.2-klein-4B -l radames/
 ```
 
 One command, same as the models above: it runs the reference pipeline once to get the FP8
-calibration activations and the VAE normalisation constants, exports the three ONNX graphs, patches
+calibration activations and the VAE normalisation constants, exports the four ONNX graphs, patches
 them (`fix_qwen_complex` for the Qwen COMPLEX128 casts, `fix_klein_dynamic_seq` for the baked
 sequence length), builds the bf16 and FP8 transformers, the Qwen encoder and both VAE halves, builds
 RIFE from the vendored ONNX, and stages a bundle the node loads directly. It refuses to finish if any
 piece is missing. Nothing outside this repo and the HF snapshot is needed; `--model` also takes a
 local snapshot directory.
 
-Expect ~18 GB of engines (the bf16 transformer alone is 7.8 GB) plus the ONNX intermediates, and a
+For distilled 4B, expect ~18 GB of engines (the bf16 transformer alone is 7.8 GB) plus the ONNX intermediates, and a
 long build — the transformer and Qwen engines dominate. Steps are idempotent enough to resume: a
 rerun reuses an existing calibration directory.
 
@@ -146,6 +145,36 @@ rerun reuses an existing calibration directory.
   another geometry; cost scales with `(W/16)*(H/16)` tokens, so 1024x1024 is ~5.7x the 320x576 work.
 - `--hw-compat ampere_plus` makes the engines portable across SM 8.0+ instead of locked to the
   build GPU.
+
+#### Reference outpaint with Klein base 9B
+
+The [360° ERP LoRA](https://huggingface.co/nomadoor/flux-2-klein-9B-360-erp-outpaint-lora)
+requires access to `black-forest-labs/FLUX.2-klein-base-9B` under its non-commercial license.
+
+```sh
+uv run python train-lora.py --type klein --model black-forest-labs/FLUX.2-klein-base-9B \
+  -l "nomadoor/flux-2-klein-9B-360-erp-outpaint-lora:0.9|flux-2-klein-9B-360-erp-outpaint-lora_V1.safetensors" \
+  --opt-width 2048 --opt-height 1024 --klein-quality quality --output engines/klein-9b-erp
+```
+
+Use a fresh output directory. The fused transformer takes 12288-wide text embeddings from
+Qwen3-8B, not the 7680-wide embeddings of the 4B bundle. Do not mix engines. The 2K reference
+edit uses 8192 noisy tokens plus 8192 reference tokens, in addition to the text.
+If PyTorch runs out of VRAM during BF16 ONNX tracing, set `KLEIN_ONNX_DEVICE=cpu` in the
+exporter's environment and rerun the same command/output. This trades GPU memory for host RAM
+on the tracing step only; it does not lower the TensorRT build or inference memory requirements.
+
+Use the **streaming reference** API: set the model card's trigger with `flux2_stream_set_prompt`,
+call `flux2_stream_set_guidance(stream, 5.f, "text, worst quality, blurry, ugly")` and
+`flux2_stream_set_steps(stream, 20)`. Supply the 2:1 green ERP canvas via
+`flux2_stream_set_reference`, then generate with `flux2_stream_frame_cached`. No inpaint mask.
+Full guidance uses both prompts with the same reference; scale 1 keeps the single-pass path.
+
+To validate on the target GPU, replay the captured PyTorch activations through the exported plans:
+
+```sh
+uv run python tools/check_klein_bundle.py engines/klein-9b-erp engines/klein-9b-erp_calib-klein
+```
 
 ### FLUX.3-image-klein (`--type flux3`)
 
@@ -183,7 +212,8 @@ bundle folder, then in its parent):
 python src/streamdiffusion/klein/build_rife.py src/streamdiffusion/klein/assets/rife_ifnet_fp16.onnx engines/rife_ifnet_fp16.plan
 ```
 
-The engine covers 64..1024 px per side (`KLEIN_HW_COMPAT=ampere_plus` for a portable one). RIFE runs
+Standalone defaults cover 64..1024 px per side; the Klein builder extends the profile to fit the
+bundle resolution (`KLEIN_HW_COMPAT=ampere_plus` for a portable engine). RIFE runs
 after each diffusion on the same producer thread, so it lowers the diffused rate; at 1024 on a 4090
 it costs ~7-13 ms per frame at exp 1 and ~21-26 ms at exp 2 (`validation_cpp/sd_video_harness --rife
 PLAN --rife-exp N` measures both):

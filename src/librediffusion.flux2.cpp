@@ -1,14 +1,14 @@
 /**
- * FLUX.2-klein-4B C++ pipeline: instruct-from-noise single-image txt2img.
+ * FLUX.2-klein C++ pipeline: txt2img and reference-image editing.
  *
  * Flow (verified vs diffusers Flux2KleinPipeline, SHA f3d42be):
- *   tokenize(prompt) [streaming; the base path takes golden input_ids] -> Qwen3 (3 layers stacked -> 7680)
+ *   tokenize(prompt) -> Qwen3 (3 hidden layers stacked)
  *   -> build 4-col img_ids / txt_ids -> pack pure-noise latent [B,Lp,128]
  *   -> for step in [0..N): transformer(velocity) ; x += (sigma_{i+1}-sigma_i)*velocity   (Euler)
  *   -> unpack -> bn denormalize -> unpatchify -> VAE decode -> RGBA.
  *
- * No CFG (guidance=1.0, distilled). The base path uses no reference image (pure noise); the
- * reference-token path (concat image tokens to the seq) is designed-compatible (extend Lp + concat ids).
+ * Distilled mode runs one conditional prediction per step. Base CFG additionally predicts
+ * velocity for a negative (or empty) prompt using the very same noisy and reference tokens.
  */
 #include "librediffusion.flux2.hpp"
 
@@ -21,6 +21,12 @@
 
 namespace librediffusion
 {
+
+static void synchronize(cudaStream_t stream)
+{
+  if(const auto e = cudaStreamSynchronize(stream); e != cudaSuccess)
+    throw std::runtime_error(cudaGetErrorString(e));
+}
 
 static float compute_empirical_mu(int image_seq_len, int num_steps)
 {
@@ -66,6 +72,8 @@ Flux2Pipeline::Flux2Pipeline(const Flux2EnginePaths& paths)
 
 Flux2Pipeline::~Flux2Pipeline() { free_scratch(); }
 
+int Flux2Pipeline::text_width() const { return transformer_->text_width(); }
+
 // Grow-only device scratch: reuse the existing buffer when it is already large enough, otherwise
 // (re)allocate. Reallocation moves the address, so any consumer that bakes the pointer (none here —
 // these are per-call working buffers on a per-call stream) would need to react; for klein the buffers
@@ -90,7 +98,7 @@ void* Flux2Pipeline::grow_scratch(Scratch& s, size_t bytes)
 
 void Flux2Pipeline::free_scratch()
 {
-  for(Scratch* s : {&sc_x_, &sc_vel_, &sc_full_in_, &sc_full_ids_, &sc_unpacked_, &sc_patched_,
+  for(Scratch* s : {&sc_x_, &sc_vel_, &sc_full_ids_, &sc_unpacked_, &sc_patched_,
                     &sc_vae_lat_, &sc_img_, &sc_ts_})
   {
     if(s->p) cudaFree(s->p);
@@ -99,15 +107,15 @@ void Flux2Pipeline::free_scratch()
   }
 }
 
-// Run encoder seam only: input_ids/mask (device int64 [1,Lt]) -> encoder_hidden_states (device bf16 [1,Lt,7680]).
+// Run encoder seam only: ids/mask (device int64 [1,Lt]) -> embeddings (device bf16 [1,Lt,D]).
 void Flux2Pipeline::encode_text(
     const int64_t* input_ids, const int64_t* attention_mask, __nv_bfloat16* ehs_out, int Lt,
     cudaStream_t stream)
 {
-  qwen_->forward(input_ids, attention_mask, ehs_out, 1, Lt, 7680, stream);
+  qwen_->forward(input_ids, attention_mask, ehs_out, 1, Lt, text_width(), stream);
 }
 
-// Full denoise+decode. init_noise: device bf16 packed [1,Lp,128] (pure noise). ehs device bf16 [1,Lt,7680].
+// Full denoise+decode. init_noise: device bf16 packed [1,Lp,128] (pure noise). ehs device bf16 [1,Lt,D].
 // bn_mean/bn_std: device fp32 [128]. img_ids/txt_ids: device fp32. Writes rgba_out (device uint8 [H*W*4]).
 // out_final_latent (optional, device bf16 [1,Lp,128]) captures the post-Euler latent for seam validation.
 void Flux2Pipeline::denoise_decode(
@@ -132,9 +140,8 @@ void Flux2Pipeline::denoise_decode(
   auto sig = klein_sigmas(num_steps, Lp);
   for(int step = 0; step < num_steps; ++step)
   {
-    float ts_host = sig[step];
-    cudaMemcpyAsync(ts_dev, &ts_host, sizeof(float), cudaMemcpyHostToDevice, stream);
-    transformer_->forward(x, ehs, ts_dev, img_ids, txt_ids, vel, B, Lp, Lt, 7680, stream);
+    cudaMemcpyAsync(ts_dev, sig.data() + step, sizeof(float), cudaMemcpyHostToDevice, stream);
+    transformer_->forward(x, ehs, ts_dev, img_ids, txt_ids, vel, B, Lp, Lt, stream);
     float dt = sig[step + 1] - sig[step];
     launch_klein_euler_axpy(x, vel, dt, packed_n, stream);
   }
@@ -152,7 +159,7 @@ void Flux2Pipeline::denoise_decode(
   // to rgba uint8
   launch_klein_chw_to_rgba_u8(img, rgba_out, H, W, stream);
 
-  cudaStreamSynchronize(stream);
+  synchronize(stream);
   // working buffers are persistent (grow-only members) -> no per-call free
 }
 
@@ -188,7 +195,7 @@ void Flux2Pipeline::encode_reference(
   launch_klein_pack(patched, ref_tokens_out, B, 128, Th, Tw, stream);
   // reference ids (T=t_offset)
   launch_klein_ref_ids(ref_ids_out, Th, Tw, t_offset, stream);
-  cudaStreamSynchronize(stream);  // working buffers are persistent members; ensure reuse-safety before return
+  synchronize(stream);
 }
 
 void Flux2Pipeline::denoise_decode_ref(
@@ -196,7 +203,8 @@ void Flux2Pipeline::denoise_decode_ref(
     const float* img_ids, const float* ref_ids, const float* txt_ids, const float* bn_mean,
     const float* bn_std, int Lp, int Lt, int Th, int Tw, int num_steps,
     unsigned char* rgba_out, __nv_bfloat16* out_final_latent, cudaStream_t stream,
-    float strength, const float* sigmas, int n_sigmas, const float* inpaint_mask)
+    float strength, const float* sigmas, int n_sigmas, const float* inpaint_mask,
+    const __nv_bfloat16* negative_ehs, float guidance_scale)
 {
   const int B = 1, C = 32;
   const long packed_n = (long)Lp * 128;       // noisy-latent token count
@@ -205,17 +213,20 @@ void Flux2Pipeline::denoise_decode_ref(
 
   const int H = Th * 2 * 8, W = Tw * 2 * 8;
   // persistent grow-only working buffers (reused across keyframes; freed in the destructor)
-  __nv_bfloat16* x = (__nv_bfloat16*)grow_scratch(sc_x_, packed_n * sizeof(__nv_bfloat16));
-  __nv_bfloat16* full_in = (__nv_bfloat16*)grow_scratch(sc_full_in_, full_n * sizeof(__nv_bfloat16));
+  // Keep [changing x | constant ref] contiguous; Euler updates only the first half.
+  __nv_bfloat16* x = (__nv_bfloat16*)grow_scratch(sc_x_, full_n * sizeof(__nv_bfloat16));
+  cudaMemcpyAsync(x + packed_n, ref_tokens, packed_n * sizeof(*x), cudaMemcpyDeviceToDevice, stream);
   __nv_bfloat16* vel = (__nv_bfloat16*)grow_scratch(sc_vel_, full_n * sizeof(__nv_bfloat16));  // velocity for all Limg tokens
   float* full_ids = (float*)grow_scratch(sc_full_ids_, (long)Limg * 4 * sizeof(float));
-  __nv_bfloat16* unpacked = (__nv_bfloat16*)grow_scratch(sc_unpacked_, (long)128 * Th * Tw * sizeof(__nv_bfloat16));
+  // The decoder's unpack buffer is unused during denoising. Only CFG needs it large enough
+  // for a second full velocity prediction; a distilled frame allocates no CFG scratch.
+  __nv_bfloat16* unpacked = (__nv_bfloat16*)grow_scratch(sc_unpacked_, (negative_ehs ? full_n : packed_n) * sizeof(__nv_bfloat16));
   __nv_bfloat16* vae_lat = (__nv_bfloat16*)grow_scratch(sc_vae_lat_, (long)C * (Th * 2) * (Tw * 2) * sizeof(__nv_bfloat16));
   __nv_bfloat16* img = (__nv_bfloat16*)grow_scratch(sc_img_, (long)3 * H * W * sizeof(__nv_bfloat16));
   float* ts_dev = (float*)grow_scratch(sc_ts_, sizeof(float));
 
   // concatenate ids ONCE (fixed across steps): [img_ids | ref_ids]. ids are fp32 [Lp,4], so this
-  // is a plain device-to-device copy of each half (NOT the bf16 concat kernel).
+  // is a plain device-to-device copy of each half.
   cudaMemcpyAsync(full_ids, img_ids, (long)Lp * 4 * sizeof(float), cudaMemcpyDeviceToDevice, stream);
   cudaMemcpyAsync(full_ids + (long)Lp * 4, ref_ids, (long)Lp * 4 * sizeof(float),
                   cudaMemcpyDeviceToDevice, stream);
@@ -250,16 +261,18 @@ void Flux2Pipeline::denoise_decode_ref(
 
   for(int step = 0; step < nsteps; ++step)
   {
-    // rebuild concatenated hidden states each step (noisy x changes; ref tokens fixed).
-    launch_klein_concat_seq(x, ref_tokens, full_in, packed_n, packed_n, stream);
-
-    float ts_host = sig[step];
-    cudaMemcpyAsync(ts_dev, &ts_host, sizeof(float), cudaMemcpyHostToDevice, stream);
-    transformer_->forward(full_in, ehs, ts_dev, full_ids, txt_ids, vel, B, Limg, Lt, 7680, stream);
+    cudaMemcpyAsync(ts_dev, sig.data() + step, sizeof(float), cudaMemcpyHostToDevice, stream);
+    transformer_->forward(x, ehs, ts_dev, full_ids, txt_ids, vel, B, Limg, Lt, stream);
 
     // Euler step uses ONLY the first Lp velocity rows (pipeline.py:1018 noise_pred[:, :Lp, :]).
     float dt = sig[step + 1] - sig[step];
-    launch_klein_euler_axpy(x, vel, dt, packed_n, stream);
+    if(negative_ehs)
+    {
+      transformer_->forward(x, negative_ehs, ts_dev, full_ids, txt_ids, unpacked, B, Limg, Lt, stream);
+      launch_klein_cfg_euler(x, vel, unpacked, guidance_scale, dt, packed_n, stream);
+    }
+    else
+      launch_klein_euler_axpy(x, vel, dt, packed_n, stream);
 
     // Inpaint: keep the UNMASKED region on the reference's noise trajectory, regenerate only where the
     // mask is 1. x = mask*x + (1-mask)*scale_noise(ref, sigma_next) (Flux2KleinInpaintPipeline:1209-1220).
@@ -275,7 +288,7 @@ void Flux2Pipeline::denoise_decode_ref(
   vae_dec_->decode(vae_lat, img, B, Th * 2, Tw * 2, stream);
   launch_klein_chw_to_rgba_u8(img, rgba_out, H, W, stream);
 
-  cudaStreamSynchronize(stream);
+  synchronize(stream);
   // working buffers are persistent (grow-only members) -> no per-call free
 }
 

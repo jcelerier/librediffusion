@@ -1,15 +1,15 @@
-"""FLUX.2-klein-4B ONNX export.
+"""FLUX.2-klein ONNX export.
 
 Exports three ONNX graphs from diffusers Flux2 modules (option (b): direct torch.onnx export — chosen
 over extending demoDiffusion because Flux2 is a brand-new arch with no demo pipeline, and direct export
 lets us pin the exact C++ I/O contract):
 
-  transformer : hidden_states[B,Lp,128] bf16, encoder_hidden_states[B,Lt,7680] bf16, timestep[B] fp32,
+  transformer : hidden_states[B,Lp,128] bf16, encoder_hidden_states[B,Lt,3*QwenWidth] bf16, timestep[B] fp32,
                 img_ids[B,Lp,4] fp32, txt_ids[B,Lt,4] fp32  ->  velocity[B,Lp,128] bf16
                 (NO pooled, NO guidance. kv_cache=None.)
-  vae_decoder : latent[B,32,h,w] bf16 -> image[B,3,H,W] fp32   (32-ch AutoencoderKLFlux2)
-  vae_encoder : image[B,3,H,W] fp32 -> latent_dist mean[B,32,h,w] (argmax/mean used by pipeline)
-  qwen3_encoder: handled separately (see note) — emits hidden layers (9,18,27).
+  vae_decoder : latent[B,32,h,w] bf16 -> image[B,3,H,W] bf16
+  vae_encoder : image[B,3,H,W] bf16 -> latent_dist mean[B,32,h,w] bf16
+  qwen3_encoder : concatenated hidden layers (9,18,27), bf16
 
 The transformer is exported in bf16 (TRT will quantize to FP8 in a later build step via modelopt, OR
 we build bf16 first for the correctness gate). VAE in bf16. Qwen in bf16.
@@ -82,7 +82,9 @@ TOK_H, TOK_W = LAT_H // 2, LAT_W // 2  # after 2x2 patchify
 LP = TOK_H * TOK_W
 LT = int(_os.environ.get("KLEIN_TEXT_LEN", "512"))  # qwen seq
 print(f"[klein] export geometry {W}x{H} -> latent {LAT_W}x{LAT_H}, Lp={LP}, Lt={LT}")
-DEV = "cuda"
+# ONNX tracing does not need CUDA. Use host RAM when the tracer cannot coexist with 9B
+# weights in VRAM; calibration and the TensorRT build still run on the target GPU.
+DEV = os.environ.get("KLEIN_ONNX_DEVICE", "cuda")
 DT = torch.bfloat16
 
 
@@ -115,10 +117,11 @@ def export_transformer():
     m = Flux2Transformer2DModel.from_pretrained(KLEIN, subfolder="transformer", torch_dtype=DT).to(DEV).eval()
     w = TransformerWrapper(m).eval()
 
-    hs = torch.randn(1, LP, 128, dtype=DT, device=DEV)
-    ehs = torch.randn(1, LT, 7680, dtype=DT, device=DEV)
+    trace_lp = int(_os.environ.get("KLEIN_TRACE_LP", LP))
+    hs = torch.randn(1, trace_lp, 128, dtype=DT, device=DEV)
+    ehs = torch.randn(1, LT, m.config.joint_attention_dim, dtype=DT, device=DEV)
     ts = torch.tensor([1.0], dtype=torch.float32, device=DEV)
-    img_ids = torch.zeros(1, LP, 4, dtype=torch.float32, device=DEV)
+    img_ids = torch.zeros(1, trace_lp, 4, dtype=torch.float32, device=DEV)
     txt_ids = torch.zeros(1, LT, 4, dtype=torch.float32, device=DEV)
 
     with torch.no_grad():
@@ -171,12 +174,11 @@ def export_vae():
     print("loading vae...")
     vae = AutoencoderKLFlux2.from_pretrained(KLEIN, subfolder="vae", torch_dtype=DT).to(DEV).eval()
 
-    # decoder: latent [B,32,LAT_H,LAT_W] -> image
+    # The VAE graph has dynamic spatial axes. Tracing a 2K frame retains tens of GB of
+    # activations for no benefit; the TRT builder sets the actual bundle geometry.
+    trace_h, trace_w = min(H, 512), min(W, 512)
     dec = VaeDecoderWrapper(vae).eval()
-    lat = torch.randn(1, 32, LAT_H, LAT_W, dtype=DT, device=DEV)
-    with torch.no_grad():
-        img = dec(lat)
-    print("vae decode test:", img.shape, img.dtype)
+    lat = torch.randn(1, 32, trace_h // 8, trace_w // 8, dtype=DT, device=DEV)
     ddst = OUT / "vae_decoder"
     ddst.mkdir(parents=True, exist_ok=True)
     torch.onnx.export(
@@ -189,10 +191,7 @@ def export_vae():
 
     # encoder: image [B,3,H,W] -> latent mean [B,32,LAT_H,LAT_W]
     enc = VaeEncoderWrapper(vae).eval()
-    im = torch.randn(1, 3, H, W, dtype=DT, device=DEV)
-    with torch.no_grad():
-        z = enc(im)
-    print("vae encode test:", z.shape, z.dtype)
+    im = torch.randn(1, 3, trace_h, trace_w, dtype=DT, device=DEV)
     edst = OUT / "vae_encoder"
     edst.mkdir(parents=True, exist_ok=True)
     torch.onnx.export(
@@ -205,7 +204,7 @@ def export_vae():
 
 
 class Qwen3Wrapper(torch.nn.Module):
-    """Emits the 3 stacked hidden layers already mapped to [B, Lt, 7680]."""
+    """Concatenate the same three hidden layers as Flux2KleinPipeline.encode_prompt."""
     LAYERS = (9, 18, 27)
 
     def __init__(self, te):
@@ -215,9 +214,7 @@ class Qwen3Wrapper(torch.nn.Module):
     def forward(self, input_ids, attention_mask):
         out = self.te(input_ids=input_ids, attention_mask=attention_mask,
                       output_hidden_states=True, use_cache=False)
-        stacked = torch.stack([out.hidden_states[k] for k in self.LAYERS], dim=1)
-        b, nc, sl, hd = stacked.shape
-        return stacked.permute(0, 2, 1, 3).reshape(b, sl, nc * hd)
+        return torch.cat([out.hidden_states[k] for k in self.LAYERS], dim=-1)
 
 
 def export_qwen():
@@ -229,7 +226,8 @@ def export_qwen():
     # mask that yields NaN through the bf16 TRT engine. Eager masking exports cleanly and stays finite.
     te = Qwen3ForCausalLM.from_pretrained(KLEIN, subfolder="text_encoder", torch_dtype=DT,
                                           attn_implementation="eager").to(DEV).eval()
-    w = Qwen3Wrapper(te).eval()
+    # Only hidden states enter the DiT; don't evaluate the causal LM vocabulary projection.
+    w = Qwen3Wrapper(te.model).eval()
     ids = torch.ones(1, LT, dtype=torch.int64, device=DEV)
     mask = torch.ones(1, LT, dtype=torch.int64, device=DEV)
     with torch.no_grad():
@@ -251,6 +249,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--which", default="all", choices=["all", "transformer", "vae", "qwen"])
     a = ap.parse_args()
+    torch.set_grad_enabled(False)
     if a.which in ("all", "transformer"):
         export_transformer()
     if a.which in ("all", "vae"):
