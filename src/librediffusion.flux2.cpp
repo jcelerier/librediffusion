@@ -88,10 +88,10 @@ Flux2Pipeline::Flux2Pipeline(const Flux2EnginePaths& paths)
   cudaEventCreateWithFlags(&activations_free_, cudaEventDisableTiming);
 }
 
+// The last stream may belong to the caller and already be destroyed: cudaFree waits for the
+// device instead.
 Flux2Pipeline::~Flux2Pipeline()
 {
-  if(activations_stream_)
-    cudaStreamSynchronize(activations_stream_);
   free_scratch();
   if(activations_free_)
     cudaEventDestroy(activations_free_);
@@ -99,15 +99,15 @@ Flux2Pipeline::~Flux2Pipeline()
 }
 
 // A call on another stream than the previous one must not start before the previous one's
-// engines are done with the shared activation buffer.
-void Flux2Pipeline::use_stream(cudaStream_t stream)
+// engines are done with the shared activation buffer. Each call marks its end on its own stream,
+// which is alive for the call; the previous stream may since have been destroyed.
+Flux2Pipeline::StreamUse Flux2Pipeline::use_stream(cudaStream_t stream)
 {
-  if(activations_stream_ != stream)
-  {
-    cudaEventRecord(activations_free_, activations_stream_);
+  if(activations_used_ && activations_stream_ != stream)
     cudaStreamWaitEvent(stream, activations_free_, 0);
-    activations_stream_ = stream;
-  }
+  activations_stream_ = stream;
+  activations_used_ = true;
+  return StreamUse{activations_free_, stream};
 }
 
 int Flux2Pipeline::text_width() const { return transformer_->text_width(); }
@@ -150,7 +150,7 @@ void Flux2Pipeline::encode_text(
     const int64_t* input_ids, const int64_t* attention_mask, __nv_bfloat16* ehs_out, int Lt,
     cudaStream_t stream)
 {
-  use_stream(stream);
+  const auto activations_in_use = use_stream(stream);
   qwen_->forward(input_ids, attention_mask, ehs_out, 1, Lt, text_width(), stream);
 }
 
@@ -163,7 +163,7 @@ void Flux2Pipeline::denoise_decode(
     int Lp, int Lt, int Th, int Tw, int num_steps,
     unsigned char* rgba_out, __nv_bfloat16* out_final_latent, cudaStream_t stream)
 {
-  use_stream(stream);
+  const auto activations_in_use = use_stream(stream);
   const int B = 1, C = 32;
   const long packed_n = (long)Lp * 128;
   const int H = Th * 2 * 8, W = Tw * 2 * 8;
@@ -212,7 +212,7 @@ void Flux2Pipeline::encode_reference(
     int Th, int Tw, float t_offset, __nv_bfloat16* ref_tokens_out, float* ref_ids_out,
     cudaStream_t stream)
 {
-  use_stream(stream);
+  const auto activations_in_use = use_stream(stream);
   if(!vae_enc_)
     throw std::runtime_error("klein: reference path needs a vae_encoder engine");
   const int B = 1, C = 32;
@@ -247,7 +247,7 @@ void Flux2Pipeline::denoise_decode_ref(
     float strength, const float* sigmas, int n_sigmas, const float* inpaint_mask,
     const __nv_bfloat16* negative_ehs, float guidance_scale)
 {
-  use_stream(stream);
+  const auto activations_in_use = use_stream(stream);
   const int B = 1, C = 32;
   const long packed_n = (long)Lp * 128;       // noisy-latent token count
   const int Limg = 2 * Lp;                     // concatenated image tokens (noisy | ref)

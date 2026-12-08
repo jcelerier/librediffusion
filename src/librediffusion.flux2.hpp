@@ -99,7 +99,16 @@ private:
   void* activations_{};
   cudaStream_t activations_stream_{};
   cudaEvent_t activations_free_{};
-  void use_stream(cudaStream_t stream);
+  bool activations_used_{};
+  struct StreamUse
+  {
+    cudaEvent_t done;
+    cudaStream_t stream;
+    StreamUse(cudaEvent_t e, cudaStream_t s) : done{e}, stream{s} {}
+    StreamUse(const StreamUse&) = delete;
+    ~StreamUse() { cudaEventRecord(done, stream); }
+  };
+  StreamUse use_stream(cudaStream_t stream);
 };
 
 } // namespace librediffusion
