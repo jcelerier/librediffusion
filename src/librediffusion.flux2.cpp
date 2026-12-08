@@ -13,6 +13,7 @@
 #include "librediffusion.flux2.hpp"
 
 #include "kernels.hpp"
+#include "model_cache.hpp"
 #include "tensorrt_wrappers_klein.hpp"
 
 #include <cmath>
@@ -63,6 +64,9 @@ std::vector<float> klein_sigmas(int num_steps, int image_seq_len)
 
 Flux2Pipeline::Flux2Pipeline(const Flux2EnginePaths& paths)
 {
+  // The transformer runs every step, the Qwen encoder once per prompt.
+  const auto engines = plan_weight_streaming(
+      {paths.transformer, paths.vae_decoder, paths.vae_encoder, paths.qwen});
   transformer_ = std::make_unique<Flux2TransformerWrapper>(paths.transformer);
   qwen_ = std::make_unique<Qwen3EncoderWrapper>(paths.qwen);
   vae_dec_ = std::make_unique<KleinVAEDecoderWrapper>(paths.vae_decoder);

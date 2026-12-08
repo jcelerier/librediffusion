@@ -28,6 +28,7 @@ LAT_H, LAT_W = H // 8, W // 8
 LP = (LAT_H // 2) * (LAT_W // 2)
 
 LOG = trt.Logger(trt.Logger.INFO)
+STREAMING = os.environ.get("KLEIN_WEIGHT_STREAMING", "0") == "1"  # transformer + Qwen encoder
 
 
 def _apply_hw_compat(config):
@@ -47,7 +48,7 @@ def _apply_hw_compat(config):
         print(f"[I] klein TRT hardware compatibility: {hc} (PORTABLE; ~5-15% slower, larger)")
 
 
-def build(onnx_path, engine_path, profiles, bf16=True, fp8=False, workspace_gb=12):
+def build(onnx_path, engine_path, profiles, bf16=True, fp8=False, workspace_gb=12, streaming=False):
     builder = trt.Builder(LOG)
     flags = 1 << int(trt.NetworkDefinitionCreationFlag.STRONGLY_TYPED)
     network = builder.create_network(flags)
@@ -63,6 +64,9 @@ def build(onnx_path, engine_path, profiles, bf16=True, fp8=False, workspace_gb=1
     config = builder.create_builder_config()
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_gb << 30)
     _apply_hw_compat(config)  # KLEIN_HW_COMPAT env: none|ampere_plus|same_cc (portable engines)
+    if streaming:
+        # Weights may then stay on the host and stream in per run: a GPU smaller than the plan can run it.
+        config.set_flag(trt.BuilderFlag.WEIGHT_STREAMING)
     # strongly-typed network: dtypes come from the ONNX graph; bf16/fp8 are intrinsic.
     profile = builder.create_optimization_profile()
     for name, (mn, opt, mx) in (profiles(network) if callable(profiles) else profiles).items():
@@ -95,7 +99,7 @@ def transformer_profile(network):
 
 def build_transformer():
     build(ONNX / "transformer_dynseq/model.onnx", ENG / "transformer_bf16.plan",
-          transformer_profile, workspace_gb=14)
+          transformer_profile, workspace_gb=14, streaming=STREAMING)
 
 
 def build_qwen():
@@ -103,7 +107,8 @@ def build_qwen():
         "input_ids": ((1, LT), (1, LT), (1, LT)),
         "attention_mask": ((1, LT), (1, LT), (1, LT)),
     }
-    build(ONNX / "qwen3_encoder/model_fixed.onnx", ENG / "qwen3_encoder_bf16.plan", profiles, workspace_gb=10)
+    build(ONNX / "qwen3_encoder/model_fixed.onnx", ENG / "qwen3_encoder_bf16.plan", profiles, workspace_gb=10,
+          streaming=STREAMING)
 
 
 def build_vae_decoder():
