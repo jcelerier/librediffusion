@@ -1,4 +1,4 @@
-/** FLUX.2-klein-4B TensorRT wrappers implementation. */
+/** FLUX.2-klein TensorRT wrappers implementation. */
 #include "tensorrt_wrappers_klein.hpp"
 
 #include "model_cache.hpp"
@@ -110,16 +110,20 @@ void Flux2TransformerWrapper::loadEngine(const std::string& p)
        {"img_ids", nvinfer1::DataType::kFLOAT},
        {"txt_ids", nvinfer1::DataType::kFLOAT},
        {"velocity", nvinfer1::DataType::kBF16}});
+  const auto d = cached_engine_->getEngine()->getTensorShape("encoder_hidden_states");
+  if(d.nbDims != 3 || d.d[2] <= 0)
+    throw std::runtime_error("klein: transformer needs a fixed text embedding width: " + p);
+  text_width_ = static_cast<int>(d.d[2]);
 }
 
 void Flux2TransformerWrapper::forward(
     const __nv_bfloat16* hidden_states, const __nv_bfloat16* encoder_hidden_states,
     const float* timestep, const float* img_ids, const float* txt_ids,
-    __nv_bfloat16* velocity, int batch, int Lp, int Lt, int D, cudaStream_t stream)
+    __nv_bfloat16* velocity, int batch, int Lp, int Lt, cudaStream_t stream)
 {
   auto* c = context_.get();
   bindIn(c, "hidden_states", hidden_states, dims3(batch, Lp, 128));
-  bindIn(c, "encoder_hidden_states", encoder_hidden_states, dims3(batch, Lt, D));
+  bindIn(c, "encoder_hidden_states", encoder_hidden_states, dims3(batch, Lt, text_width_));
   bindIn(c, "timestep", timestep, dims1(batch));
   bindIn(c, "img_ids", img_ids, dims3(batch, Lp, 4));
   bindIn(c, "txt_ids", txt_ids, dims3(batch, Lt, 4));
@@ -192,6 +196,9 @@ void Qwen3EncoderWrapper::forward(
   auto* c = context_.get();
   bindIn(c, "input_ids", input_ids, dims2(batch, Lt));
   bindIn(c, "attention_mask", attention_mask, dims2(batch, Lt));
+  const auto out = c->getTensorShape("encoder_hidden_states");
+  if(out.nbDims != 3 || out.d[0] != batch || out.d[1] != Lt || out.d[2] != D)
+    throw std::runtime_error("klein: Qwen output shape does not match the transformer text embedding");
   bindOut(c, "encoder_hidden_states", encoder_hidden_states);
   if(!c->enqueueV3(stream))
     throw std::runtime_error("klein: qwen enqueueV3 failed");

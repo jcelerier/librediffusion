@@ -36,7 +36,9 @@ elif _hc in ("same_cc", "same"):
 
 prof = builder.create_optimization_profile()
 # single input 'frames' [B,6,H,W]; profile mirrors the deployed engine.
-prof.set_shape("frames", (1, 6, 64, 64), (2, 6, 512, 512), (7, 6, 1024, 1024))
+prof.set_shape("frames", (1, 6, 64, 64), (2, 6, 512, 512),
+               (7, 6, int(os.environ.get("RIFE_MAX_HEIGHT", 1024)),
+                int(os.environ.get("RIFE_MAX_WIDTH", 1024))))
 cfg.add_optimization_profile(prof)
 
 print(f"building rife engine -> {eng_path} ...")

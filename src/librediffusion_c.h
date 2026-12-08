@@ -1118,7 +1118,7 @@ librediffusion_cuda_memcpy_d2h(void* dst, const void* src, size_t size);
 LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
 librediffusion_cuda_device_synchronize(void);
 
-/* ===================== FLUX.2-klein-4B ===================== */
+/* ===================== FLUX.2-klein ===================== */
 /* Opaque klein pipeline handle. */
 typedef struct librediffusion_flux2* librediffusion_flux2_handle;
 
@@ -1131,14 +1131,19 @@ librediffusion_flux2_create(
 LIBREDIFFUSION_API void LIBREDIFFUSION_CALL
 librediffusion_flux2_destroy(librediffusion_flux2_handle h);
 
-/* Qwen3 encode seam: input_ids/attention_mask DEVICE int64 [1,Lt] -> ehs_out DEVICE bf16 [1,Lt,7680]. */
+/* Model-specific text embedding width D (7680 for 4B, 12288 for 9B); 0 for a null handle.
+ * Use this width to size device buffers passed to the encode and denoise seams below. */
+LIBREDIFFUSION_API int LIBREDIFFUSION_CALL
+librediffusion_flux2_text_width(librediffusion_flux2_handle h);
+
+/* Qwen3 encode seam: input_ids/attention_mask DEVICE int64 [1,Lt] -> ehs_out DEVICE bf16 [1,Lt,D]. */
 LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
 librediffusion_flux2_encode_text(
     librediffusion_flux2_handle h, const void* input_ids, const void* attention_mask, void* ehs_out,
     int Lt);
 
 /* Full txt2img-from-noise: produces an RGBA uint8 image [H*W*4] on the host (rgba_host).
- * init_noise DEVICE bf16 packed [1,Lp,128]; ehs DEVICE bf16 [1,Lt,7680]; bn_mean/bn_std DEVICE fp32 [128].
+ * init_noise DEVICE bf16 packed [1,Lp,128]; ehs DEVICE bf16 [1,Lt,D]; bn_mean/bn_std DEVICE fp32 [128].
  * If out_final_latent_host != NULL it receives the post-Euler packed latent [Lp*128] fp32 (seam).
  * img_ids/txt_ids are built internally on-device from Th/Tw/Lt. */
 LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
@@ -1151,7 +1156,7 @@ librediffusion_flux2_txt2img(
  * reference tokens concatenated to the noisy-latent sequence.
  *   init_noise   DEVICE bf16 [1,Lp,128] (pure noise, packed)
  *   ref_tokens   DEVICE bf16 [1,Lp,128] (packed reference tokens, from encode)
- *   ehs          DEVICE bf16 [1,Lt,7680]
+ *   ehs          DEVICE bf16 [1,Lt,D]
  *   ref_ids      DEVICE fp32 [Lp,4] (reference RoPE ids, T offset). img_ids/txt_ids built internally.
  *   bn_mean/bn_std DEVICE fp32 [128].
  * out_final_latent_host (optional) receives the post-Euler packed latent [Lp*128] fp32. */
@@ -1161,21 +1166,18 @@ librediffusion_flux2_txt2img_ref(
     const void* ref_ids, const void* bn_mean, const void* bn_std, int Th, int Tw, int Lt,
     int num_steps, unsigned char* rgba_host, float* out_final_latent_host);
 
-/* ===================== FLUX.2-klein-4B streaming =====================
- * Real-time video edit: each input frame is fed as a REFERENCE image (VAE-encoded -> reference
- * tokens concatenated to a PURE-NOISE latent sequence; denoise always starts from the SAME fixed
- * seed noise -> frame coherence). 2 steps, guidance 1.0, NO CFG, NO img2img strength.
- *
- * The Qwen text encoder is CACHED: it runs only when the prompt changes (set_prompt). Every frame
- * reuses the cached encoder_hidden_states -> per-frame cost is VAE-encode + 2 transformer passes +
- * VAE-decode (the 41ms Qwen pass is amortized to ~0 for a stable prompt).
+/* ===================== FLUX.2-klein streaming =====================
+ * Each input frame conditions the denoiser via cached reference-image tokens. Default:
+ * fixed seed, 2 steps and guidance 1 (one transformer pass per step, for distilled models).
+ * For a base checkpoint, set the model's step count and guidance. Qwen reruns only when
+ * the corresponding positive or negative prompt changes.
  *
  * Output frames are RGBA uint8 [H*W*4] (H=Th*16, W=Tw*16), the exact format RIFE consumes:
  *   librediffusion_rife_interpolate(rife, prev_out, cur_out, H, W, frames, &n);
  *
  * Usage:
  *   s = librediffusion_flux2_stream_create(transformer, qwen, vae_decoder, vae_encoder,
- *                                          tokenizer_json, Th, Tw, seed);
+ *                                          tokenizer_json, Th, Tw, seed, device);
  *   librediffusion_flux2_stream_set_prompt(s, "an oil painting of ...");  // triggers re-encode
  *   for each webcam frame:
  *     librediffusion_flux2_stream_frame(s, frame_rgba, out_rgba);         // 2-step, cached encoder
@@ -1232,6 +1234,14 @@ librediffusion_flux2_stream_set_bn(
  * with the same prompt (no-op if unchanged). Returns the number of real text tokens, or -1. */
 LIBREDIFFUSION_API int LIBREDIFFUSION_CALL
 librediffusion_flux2_stream_set_prompt(librediffusion_flux2_stream_handle s, const char* prompt);
+
+/* True classifier-free guidance for base models. scale >1 uses two predictions per step
+ * with identical image/reference inputs; NULL negative_prompt encodes the empty string.
+ * 1 (default) disables CFG with no negative encode or additional transformer pass.
+ * Call only between frames, as with set_prompt. Rejects non-finite scales and scales <1. */
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_flux2_stream_set_guidance(
+    librediffusion_flux2_stream_handle s, float guidance_scale, const char* negative_prompt);
 
 /* Process one frame: input_rgba (HOST uint8 [H*W*4], H=Th*16, W=Tw*16) -> output_rgba (HOST uint8
  * [H*W*4]). Uses the cached encoder embeds + fixed-seed pure noise + the reference-token path.
