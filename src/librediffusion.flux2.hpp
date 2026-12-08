@@ -95,6 +95,11 @@ private:
   Scratch sc_x_, sc_vel_, sc_full_ids_, sc_unpacked_, sc_patched_, sc_vae_lat_, sc_img_, sc_ts_;
   void* grow_scratch(Scratch& s, size_t bytes);  // returns s.p, reallocating only when too small
   void free_scratch();
+
+  void* activations_{};
+  cudaStream_t activations_stream_{};
+  cudaEvent_t activations_free_{};
+  void use_stream(cudaStream_t stream);
 };
 
 } // namespace librediffusion

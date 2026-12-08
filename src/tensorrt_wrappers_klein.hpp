@@ -25,10 +25,24 @@ namespace librediffusion
 {
 class CachedTensorRTEngine;
 
-class Flux2TransformerWrapper
+// With user_memory, the owner supplies the context's activation memory (set_device_memory), so
+// contexts that never run concurrently can share one buffer.
+class KleinContext
 {
 public:
-  explicit Flux2TransformerWrapper(const std::string& engine_path);
+  int64_t device_memory_size() const;
+  void set_device_memory(void* ptr, int64_t bytes);
+
+protected:
+  bool user_memory_{};
+  std::shared_ptr<CachedTensorRTEngine> cached_engine_;
+  std::unique_ptr<nvinfer1::IExecutionContext> context_;
+};
+
+class Flux2TransformerWrapper : public KleinContext
+{
+public:
+  explicit Flux2TransformerWrapper(const std::string& engine_path, bool user_memory = false);
   ~Flux2TransformerWrapper();
   Flux2TransformerWrapper(const Flux2TransformerWrapper&) = delete;
   Flux2TransformerWrapper& operator=(const Flux2TransformerWrapper&) = delete;
@@ -42,8 +56,6 @@ public:
 
 private:
   int text_width_{};
-  std::shared_ptr<CachedTensorRTEngine> cached_engine_;
-  std::unique_ptr<nvinfer1::IExecutionContext> context_;
   void loadEngine(const std::string& engine_path);
 };
 
@@ -71,10 +83,10 @@ private:
   std::unique_ptr<nvinfer1::IExecutionContext> context_;
 };
 
-class Qwen3EncoderWrapper
+class Qwen3EncoderWrapper : public KleinContext
 {
 public:
-  explicit Qwen3EncoderWrapper(const std::string& engine_path);
+  explicit Qwen3EncoderWrapper(const std::string& engine_path, bool user_memory = false);
   ~Qwen3EncoderWrapper();
   Qwen3EncoderWrapper(const Qwen3EncoderWrapper&) = delete;
   Qwen3EncoderWrapper& operator=(const Qwen3EncoderWrapper&) = delete;
@@ -85,15 +97,13 @@ public:
       int batch, int Lt, int D, cudaStream_t stream);
 
 private:
-  std::shared_ptr<CachedTensorRTEngine> cached_engine_;
-  std::unique_ptr<nvinfer1::IExecutionContext> context_;
   void loadEngine(const std::string& engine_path);
 };
 
-class KleinVAEEncoderWrapper
+class KleinVAEEncoderWrapper : public KleinContext
 {
 public:
-  explicit KleinVAEEncoderWrapper(const std::string& engine_path);
+  explicit KleinVAEEncoderWrapper(const std::string& engine_path, bool user_memory = false);
   ~KleinVAEEncoderWrapper();
   KleinVAEEncoderWrapper(const KleinVAEEncoderWrapper&) = delete;
   KleinVAEEncoderWrapper& operator=(const KleinVAEEncoderWrapper&) = delete;
@@ -103,15 +113,13 @@ public:
               cudaStream_t stream);
 
 private:
-  std::shared_ptr<CachedTensorRTEngine> cached_engine_;
-  std::unique_ptr<nvinfer1::IExecutionContext> context_;
   void loadEngine(const std::string& engine_path);
 };
 
-class KleinVAEDecoderWrapper
+class KleinVAEDecoderWrapper : public KleinContext
 {
 public:
-  explicit KleinVAEDecoderWrapper(const std::string& engine_path);
+  explicit KleinVAEDecoderWrapper(const std::string& engine_path, bool user_memory = false);
   ~KleinVAEDecoderWrapper();
   KleinVAEDecoderWrapper(const KleinVAEDecoderWrapper&) = delete;
   KleinVAEDecoderWrapper& operator=(const KleinVAEDecoderWrapper&) = delete;
@@ -121,8 +129,6 @@ public:
               cudaStream_t stream);
 
 private:
-  std::shared_ptr<CachedTensorRTEngine> cached_engine_;
-  std::unique_ptr<nvinfer1::IExecutionContext> context_;
   void loadEngine(const std::string& engine_path);
 };
 

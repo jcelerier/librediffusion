@@ -372,7 +372,9 @@ public:
    * Create an execution context from this cached engine.
    * Each wrapper should call this to get its own context.
    */
-  nvinfer1::IExecutionContext* createExecutionContext() const;
+  nvinfer1::IExecutionContext* createExecutionContext(
+      nvinfer1::ExecutionContextAllocationStrategy strategy
+      = nvinfer1::ExecutionContextAllocationStrategy::kSTATIC) const;
 
   nvinfer1::ICudaEngine* getEngine() const
   {
@@ -656,7 +658,8 @@ private:
 
 // The context's activation memory is allocated here and can be far larger than the plan file the
 // load-time check accounted for: make room among the unused engines of this device until it fits.
-inline nvinfer1::IExecutionContext* CachedTensorRTEngine::createExecutionContext() const
+inline nvinfer1::IExecutionContext* CachedTensorRTEngine::createExecutionContext(
+    nvinfer1::ExecutionContextAllocationStrategy strategy) const
 {
   touch();
   if(!engine_)
@@ -665,7 +668,7 @@ inline nvinfer1::IExecutionContext* CachedTensorRTEngine::createExecutionContext
   cudaGetDevice(&device);
   for(;;)
   {
-    if(auto* ctx = engine_->createExecutionContext())
+    if(auto* ctx = engine_->createExecutionContext(strategy))
       return ctx;
     size_t free = 0, total = 0;
     cudaMemGetInfo(&free, &total);
@@ -767,11 +770,12 @@ getCachedEngine(const std::string& engine_path)
  * Give the engines built with kWEIGHT_STREAMING the device memory left once every listed engine and
  * its execution context are resident, in list order: the first streaming engine keeps as many weights
  * on the device as fit, later ones stream the rest from host memory on each run.
- * Must run before the engines' first execution context. Returns the loaded engines: hold them until
- * the wrappers have created their contexts.
+ * shared_activations: the contexts will share one activation buffer, so reserve the largest instead
+ * of their sum. Must run before the engines' first execution context. Returns the loaded engines:
+ * hold them until the wrappers have created their contexts.
  */
 inline std::vector<std::shared_ptr<CachedTensorRTEngine>>
-plan_weight_streaming(const std::vector<std::string>& paths_by_priority)
+plan_weight_streaming(const std::vector<std::string>& paths_by_priority, bool shared_activations)
 {
   std::vector<std::shared_ptr<CachedTensorRTEngine>> engines;
   for(const auto& p : paths_by_priority)
@@ -779,7 +783,8 @@ plan_weight_streaming(const std::vector<std::string>& paths_by_priority)
       if(auto e = getCachedEngine(p))
         engines.push_back(std::move(e));
 
-  int64_t reserve = int64_t(1) << 30; // pipeline buffers and the CUDA/TensorRT runtime
+  // getDeviceMemorySizeV2 includes the streaming scratch, largest at budget 0.
+  int64_t activations = 0;
   bool streaming = false;
   for(const auto& e : engines)
   {
@@ -788,10 +793,11 @@ plan_weight_streaming(const std::vector<std::string>& paths_by_priority)
     {
       streaming = true;
       eng->setWeightStreamingBudgetV2(0);
-      reserve += eng->getWeightStreamingScratchMemorySize();
     }
-    reserve += eng->getDeviceMemorySizeV2();
+    const int64_t a = eng->getDeviceMemorySizeV2();
+    activations = shared_activations ? std::max(activations, a) : activations + a;
   }
+  const int64_t reserve = activations + (int64_t(1) << 30); // + pipeline buffers and runtime
   if(!streaming)
     return engines;
 
