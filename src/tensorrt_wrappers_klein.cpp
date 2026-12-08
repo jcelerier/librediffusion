@@ -13,12 +13,14 @@ namespace librediffusion
 namespace
 {
 std::unique_ptr<nvinfer1::IExecutionContext>
-makeContext(std::shared_ptr<CachedTensorRTEngine>& eng, const std::string& path)
+makeContext(std::shared_ptr<CachedTensorRTEngine>& eng, const std::string& path, bool user_memory = false)
 {
   eng = getCachedEngine(path);
   if(!eng || !eng->isValid())
     throw std::runtime_error("klein: failed to load engine: " + path);
-  auto ctx = std::unique_ptr<nvinfer1::IExecutionContext>(eng->createExecutionContext());
+  auto ctx = std::unique_ptr<nvinfer1::IExecutionContext>(eng->createExecutionContext(
+      user_memory ? nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED
+                  : nvinfer1::ExecutionContextAllocationStrategy::kSTATIC));
   if(!ctx)
     throw std::runtime_error("klein: failed to create context: " + path);
   return ctx;
@@ -96,12 +98,26 @@ nvinfer1::Dims dims_rope(int L)
 }
 } // namespace
 
+int64_t KleinContext::device_memory_size() const
+{
+  return cached_engine_->getEngine()->getDeviceMemorySizeV2();
+}
+
+void KleinContext::set_device_memory(void* ptr, int64_t bytes)
+{
+  context_->setDeviceMemoryV2(ptr, bytes);
+}
+
 // ---------------- Flux2Transformer ----------------
-Flux2TransformerWrapper::Flux2TransformerWrapper(const std::string& p) { loadEngine(p); }
+Flux2TransformerWrapper::Flux2TransformerWrapper(const std::string& p, bool user_memory)
+{
+  user_memory_ = user_memory;
+  loadEngine(p);
+}
 Flux2TransformerWrapper::~Flux2TransformerWrapper() = default;
 void Flux2TransformerWrapper::loadEngine(const std::string& p)
 {
-  context_ = makeContext(cached_engine_, p);
+  context_ = makeContext(cached_engine_, p, user_memory_);
   requireTypes(
       *cached_engine_, p,
       {{"hidden_states", nvinfer1::DataType::kBF16},
@@ -177,11 +193,15 @@ void Flux3TransformerWrapper::forward(
 }
 
 // ---------------- Qwen3Encoder ----------------
-Qwen3EncoderWrapper::Qwen3EncoderWrapper(const std::string& p) { loadEngine(p); }
+Qwen3EncoderWrapper::Qwen3EncoderWrapper(const std::string& p, bool user_memory)
+{
+  user_memory_ = user_memory;
+  loadEngine(p);
+}
 Qwen3EncoderWrapper::~Qwen3EncoderWrapper() = default;
 void Qwen3EncoderWrapper::loadEngine(const std::string& p)
 {
-  context_ = makeContext(cached_engine_, p);
+  context_ = makeContext(cached_engine_, p, user_memory_);
   requireTypes(
       *cached_engine_, p,
       {{"input_ids", nvinfer1::DataType::kINT64},
@@ -205,11 +225,15 @@ void Qwen3EncoderWrapper::forward(
 }
 
 // ---------------- KleinVAEEncoder ----------------
-KleinVAEEncoderWrapper::KleinVAEEncoderWrapper(const std::string& p) { loadEngine(p); }
+KleinVAEEncoderWrapper::KleinVAEEncoderWrapper(const std::string& p, bool user_memory)
+{
+  user_memory_ = user_memory;
+  loadEngine(p);
+}
 KleinVAEEncoderWrapper::~KleinVAEEncoderWrapper() = default;
 void KleinVAEEncoderWrapper::loadEngine(const std::string& p)
 {
-  context_ = makeContext(cached_engine_, p);
+  context_ = makeContext(cached_engine_, p, user_memory_);
   requireTypes(*cached_engine_, p, {{"image", nvinfer1::DataType::kBF16}, {"latent", nvinfer1::DataType::kBF16}});
 }
 void KleinVAEEncoderWrapper::encode(
@@ -223,11 +247,15 @@ void KleinVAEEncoderWrapper::encode(
 }
 
 // ---------------- KleinVAEDecoder ----------------
-KleinVAEDecoderWrapper::KleinVAEDecoderWrapper(const std::string& p) { loadEngine(p); }
+KleinVAEDecoderWrapper::KleinVAEDecoderWrapper(const std::string& p, bool user_memory)
+{
+  user_memory_ = user_memory;
+  loadEngine(p);
+}
 KleinVAEDecoderWrapper::~KleinVAEDecoderWrapper() = default;
 void KleinVAEDecoderWrapper::loadEngine(const std::string& p)
 {
-  context_ = makeContext(cached_engine_, p);
+  context_ = makeContext(cached_engine_, p, user_memory_);
   requireTypes(*cached_engine_, p, {{"latent", nvinfer1::DataType::kBF16}, {"image", nvinfer1::DataType::kBF16}});
 }
 void KleinVAEDecoderWrapper::decode(

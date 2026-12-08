@@ -208,10 +208,17 @@ def main():
 
     path = OUT / "model.onnx"
     print("exporting FP8 ONNX...")
-    hs = calib_inputs[0][0]
+    hs, ts = calib_inputs[0][0], calib_inputs[0][2]
     trace_lp = int(_os.environ.get("KLEIN_TRACE_LP", hs.shape[1]))
+    # Calibration needs the GPU, tracing does not: the 9B weights plus the tracer exceed 24 GB.
+    trace_dev = _os.environ.get("KLEIN_ONNX_DEVICE", DEV)
+    if trace_dev != DEV:
+        del calib_inputs
+        w.to(trace_dev)
+        hs, ehs, ts, img_ids, txt_ids = (t.to(trace_dev) for t in (hs, ehs, ts, img_ids, txt_ids))
+        torch.cuda.empty_cache()
     torch.onnx.export(
-        w, (hs[:, :trace_lp], ehs, calib_inputs[0][2], img_ids[:, :trace_lp], txt_ids), str(path),
+        w, (hs[:, :trace_lp], ehs, ts, img_ids[:, :trace_lp], txt_ids), str(path),
         input_names=["hidden_states", "encoder_hidden_states", "timestep", "img_ids", "txt_ids"],
         output_names=["velocity"],
         dynamic_axes={

@@ -160,9 +160,13 @@ uv run python train-lora.py --type klein --model black-forest-labs/FLUX.2-klein-
 Use a fresh output directory. The fused transformer takes 12288-wide text embeddings from
 Qwen3-8B, not the 7680-wide embeddings of the 4B bundle. Do not mix engines. The 2K reference
 edit uses 8192 noisy tokens plus 8192 reference tokens, in addition to the text.
-If PyTorch runs out of VRAM during BF16 ONNX tracing, set `KLEIN_ONNX_DEVICE=cpu` in the
-exporter's environment and rerun the same command/output. This trades GPU memory for host RAM
-on the tracing step only; it does not lower the TensorRT build or inference memory requirements.
+The exporter traces the 9B ONNX graphs on the CPU (`KLEIN_ONNX_DEVICE`): the tracer does not fit
+beside the weights in 24 GB. This affects the export only, not the engines.
+
+The bf16 transformer and Qwen encoder alone take 29 GB, the FP8 transformer and Qwen 21 GB.
+On a smaller GPU, add `--weight-streaming`: the engines then keep in VRAM what fits and stream the
+rest of their weights from host memory on every run, which is much slower. Without it, loading
+fails when they do not fit.
 
 Use the **streaming reference** API: set the model card's trigger with `flux2_stream_set_prompt`,
 call `flux2_stream_set_guidance(stream, 5.f, "text, worst quality, blurry, ugly")` and

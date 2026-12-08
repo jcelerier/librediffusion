@@ -275,6 +275,10 @@ def parse_args():
                         "export from instead of the vendored copy")
     p.add_argument("--klein-quality", choices=["speed", "quality", "both"], default="both",
                    help="klein/flux3: speed=fp8 transformer, quality=bf16, both")
+    p.add_argument("--weight-streaming", action="store_true",
+                   help="klein: build the transformer and Qwen engines so a GPU too small to hold them "
+                        "streams their weights from host memory on every run, much slower than "
+                        "keeping them resident. Without it, loading fails when they do not fit.")
     p.add_argument("--hw-compat", choices=["none", "ampere_plus", "same_cc"], default="none",
                    dest="hw_compat",
                    help="TensorRT hardware compatibility. none=engine locked to the BUILD gpu's arch "
@@ -544,9 +548,10 @@ def export_klein(args):
                KLEIN_TRACE_LP=str(trace_lp), KLEIN_BAKED_SEQ=str(trace_lp + 512),
                KLEIN_BAKED_COUNT=str(2 * (config["num_layers"] + config["num_single_layers"])),
                KLEIN_HW_COMPAT=args.hw_compat)  # portable-engine flag honored by build_klein_engines/build_one_fp8
-    # The 4B bundle fits a 24 GB GPU; larger ones stream the bf16 transformer and Qwen weights from host
-    # memory on smaller GPUs. KLEIN_WEIGHT_STREAMING=0/1 in the environment overrides.
-    env.setdefault("KLEIN_WEIGHT_STREAMING", "1" if context_dim > 7680 else "0")
+    env["KLEIN_WEIGHT_STREAMING"] = "1" if args.weight_streaming else "0"
+    # Tracing beside the 9B weights does not fit 24 GB; calibration still runs on the GPU.
+    if context_dim > 7680:
+        env.setdefault("KLEIN_ONNX_DEVICE", "cpu")
     # A KLEIN_FP8_GOLD left in the caller's environment would silently redirect the FP8 calibration
     # at someone else's activation dump, which is the whole failure mode this path exists to remove.
     # Standalone export_klein_fp8_calib.py still honours it; a build driven from here does not.
@@ -635,7 +640,7 @@ def export_klein(args):
         "model_family": "flux2",
         "base_model": args.model, "is_distilled": distilled,
         "joint_attention_dim": context_dim,
-        "weight_streaming": env["KLEIN_WEIGHT_STREAMING"] == "1",
+        "weight_streaming": args.weight_streaming,
         "loras": args.loras,
         "resolution": {"width": width, "height": height},
         "denoising_steps": 2 if distilled else 20,
