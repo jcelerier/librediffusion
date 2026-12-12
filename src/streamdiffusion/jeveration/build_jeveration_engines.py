@@ -22,6 +22,7 @@ from build_klein_engines import _apply_hw_compat  # noqa: E402
 
 LOG = trt.Logger(trt.Logger.WARNING)
 TARGETS = {"decide": 10, "clip_text": 4, "decoder": 6}     # workspace GB
+I2I_TARGETS = {"vision": 4, "source_decoder": 6, "decide_i2i": 10}
 
 
 def build(name, workspace_gb):
@@ -50,10 +51,11 @@ def build(name, workspace_gb):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--which", default="all", choices=["all", *TARGETS])
+    ap.add_argument("--which", default="all", choices=["all", "t2i", "i2i", *TARGETS, *I2I_TARGETS])
     a = ap.parse_args()
     ENG.mkdir(parents=True, exist_ok=True)
-    for name, ws in TARGETS.items():
-        if a.which in ("all", name):
+    for name, ws in {**TARGETS, **I2I_TARGETS}.items():
+        group = "t2i" if name in TARGETS else "i2i"
+        if a.which in ("all", group, name):
             print(f"building {name} (opt level {OPT_LEVEL})")
             build(name, ws)

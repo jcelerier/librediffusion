@@ -185,6 +185,13 @@ void launch_jeveration_gumbel(
     void* stream);
 // fp32 CHW [3,H,W] -> RGBA8 [H,W,4], clamped to [0,1]
 void launch_jeveration_to_rgba(const float* image, unsigned char* rgba, int H, int W, void* stream);
+// RGBA8 [H,W,4] (row pitch in bytes) -> RGBA8 [S,S,4]: shorter side to S (antialiased bicubic), centre
+// crop, as images.load_square; a copy when H == W == S
+void launch_jeveration_fit_source(
+    const unsigned char* rgba, int W, int H, size_t pitch, unsigned char* out, int S, void* stream);
+// RGBA8 [HW] -> fp32 CHW [3,HW] = u8 / 255; BT.601 luma (images.to_gray) when *decoder_task == 3
+void launch_jeveration_source_to_unit(
+    const unsigned char* rgba, const int* decoder_task, float* out, int HW, void* stream);
 
 // ===== RIFE (IFNet) frame-interpolation helpers (fp16, model-agnostic) =====
 // RGBA uint8 NHWC [H,W,4] <-> RGB fp16 CHW [3,H,W] in [0,1] (RIFE's I/O domain).

@@ -19,21 +19,26 @@ import torch.nn.functional as F
 N_TOK = 128
 P = 8 + 128 + 9          # chat head + MAX_PROMPT_TOKENS + chat tail
 CLIP_LEN = 77
+# image-to-image prefix: chat head (to <|vision_start|>) + visual tokens + <|vision_end|> + instruction + chat tail
+I2I_HEAD, N_VIS, I2I_MID = 4, 256, 1
+I2I_P = I2I_HEAD + N_VIS + I2I_MID + 128 + 9
+VIS_GRID = 16             # 512 px / (16 px patches * 2x2 merge)
 
 
 def weights_dir():
     return Path(os.environ["JEV_WEIGHTS_DIR"])
 
 
-def load_jeveration():
-    """Jeveration (language model + LoRA + heads) on cuda, checkpoint loaded, vision tower dropped"""
+def load_jeveration(keep_visual=False):
+    """Jeveration (language model + LoRA + heads) on cuda, checkpoint loaded, vision tower dropped unless keep_visual"""
     from jeveration.backbone import load_backbone
     from jeveration.model import Jeveration
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     lm, visual = load_backbone(None, torch.bfloat16)
     jev = Jeveration(lm, visual)
-    jev.visual = None
+    if not keep_visual:
+        jev.visual = None
     jev = jev.cuda().eval()
     jev.load_weights(str(weights_dir() / "jeveration.pt"))
     return jev
@@ -136,6 +141,43 @@ def load_codec():
     clip = ClipText().load(_fetch(config.CLIP_TEXT, "open_clip_model.safetensors"))
     decoder = load_decoder_weights(TATiTokDecoder(cfg), str(weights_dir() / "decoder512.pt"))
     return codebook.cuda(), clip.cuda(), decoder.cuda()
+
+
+def load_source_decoder():
+    """-> (codebook [8192, 64] fp32, the 512-px source decoder), on cuda"""
+    from safetensors import safe_open
+    from jeveration import config
+    from jeveration.tokenizer import SourceDecoder, load_decoder_weights
+    cfg = _Cfg(json.load(open(_fetch(config.TATITOK, "config.json"))))
+    cfg.dataset.preprocessing.crop_size = config.IMAGE_SIZE
+    with safe_open(_fetch(config.TATITOK, "model.safetensors"), "pt") as f:
+        codebook = f.get_tensor("quantize.embedding.weight").float()
+    decoder = load_decoder_weights(SourceDecoder(cfg), str(weights_dir() / "source_decoder512.pt"))
+    return codebook.cuda(), decoder.cuda()
+
+
+def i2i_layout(n_instr, p=I2I_P, grid=VIS_GRID):
+    """the static image-to-image prefix for an instruction of n_instr tokens, left padded to p
+    -> (first real position, image_pos [p] (visual token index, -1 elsewhere), rotary positions [3, p + N_TOK]),
+    the positions of prompts.build_prefix followed by model.decide's text-like continuation"""
+    n = I2I_HEAD + N_VIS + I2I_MID + n_instr + 9
+    pad = p - n
+    assert pad >= 0
+    img_pos = torch.full((p,), -1, dtype=torch.int32)
+    img_pos[pad + I2I_HEAD:pad + I2I_HEAD + N_VIS] = torch.arange(N_VIS, dtype=torch.int32)
+    pos = torch.zeros(3, p + N_TOK, dtype=torch.int32)
+    s = I2I_HEAD
+    pos[:, pad:pad + s] = torch.arange(s, dtype=torch.int32)
+    r = torch.arange(grid, dtype=torch.int32).repeat_interleave(grid)
+    c = torch.arange(grid, dtype=torch.int32).repeat(grid)
+    pos[0, pad + s:pad + s + N_VIS] = s
+    pos[1, pad + s:pad + s + N_VIS] = s + r
+    pos[2, pad + s:pad + s + N_VIS] = s + c
+    n_after = p - (pad + s + N_VIS)
+    pos[:, pad + s + N_VIS:p] = s + grid + torch.arange(n_after, dtype=torch.int32)
+    last = s + grid + n_after - 1
+    pos[:, p:] = last + 1 + torch.arange(N_TOK, dtype=torch.int32)
+    return pad, img_pos, pos
 
 
 # ---- ONNX-friendly layer implementations -------------------------------------------------------------------------------
@@ -374,3 +416,105 @@ class DecoderNet(nn.Module):
                 return self.decoder(z, text_guidance.float()).float()
         finally:
             _LOWP[0] = False
+
+
+class VisionNet(nn.Module):
+    """prompts.vision_tokens for one 512x512 source: source [1, 3, 512, 512] fp32 in [0, 1] (uint8 / 255)
+    -> visual tokens [1, 256, 2560] bf16 in raster order"""
+
+    def __init__(self, visual, size=512):
+        super().__init__()
+        self.visual, self.size = visual, size
+        vc = visual.config
+        self.p, self.m, self.tp = vc.patch_size, vc.spatial_merge_size, vc.temporal_patch_size
+        g = size // self.p
+        dev = next(visual.parameters()).device
+        self.register_buffer("thw", torch.tensor([[1, g, g]], dtype=torch.long, device=dev), persistent=False)
+
+    def forward(self, source):
+        p, m, tp = self.p, self.m, self.tp
+        g = self.size // p
+        u = torch.round(source.float() * 255.0)                     # the uint8 values back, exactly
+        v = u / 127.5 - 1.0
+        # prompts.patchify in at most 7 dims (TensorRT's limit is 8)
+        v = v.reshape(3, g // m, m, p, g // m, m, p).permute(1, 4, 2, 5, 0, 3, 6)
+        v = v.reshape(g * g, 3, 1, p * p).expand(-1, -1, tp, -1).reshape(g * g, 3 * tp * p * p)
+        out = self.visual(v.to(self.visual.dtype), grid_thw=self.thw, return_dict=True).pooler_output
+        return out.view(1, (g // m) ** 2, -1)
+
+
+class DecideI2INet(nn.Module):
+    """Jeveration.code_logits with an image prefix (image-to-image, heads in fp32) over a static left-padded prefix
+    of I2I_P positions: token ids, the visual tokens placed where image_pos >= 0, rotary positions given"""
+
+    def __init__(self, jev, p=I2I_P):
+        super().__init__()
+        self.jev, self.p = jev, p
+        n = p + N_TOK
+        dev = jev.z_pos.device
+        i = torch.arange(n, device=dev)
+        allowed = (i[:, None] >= i[None, :]) | ((i[:, None] >= p) & (i[None, :] >= p))
+        self.register_buffer("allowed", allowed, persistent=False)
+        self.register_buffer("eye", torch.eye(n, dtype=torch.bool, device=dev), persistent=False)
+
+    def forward(self, input_ids, attention_mask, image_pos, vis, position_ids, state, t):
+        jev, lm = self.jev, self.jev.lm
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            emb = lm.embed_tokens(input_ids.long())
+            ip = image_pos.long()
+            v = vis[0][ip[0].clamp(min=0)].to(emb.dtype)[None]
+            emb = torch.where((ip >= 0)[..., None], v, emb)
+            state = state.float()
+            tc = (jev.t_mlp(t) + jev.h_mlp(torch.zeros_like(t)))[:, None]
+            c = jev.cond(t)
+            tail = (jev.z_in(state) + jev.z_pos + tc).to(emb.dtype)
+            m = torch.cat([attention_mask.long(), torch.ones(1, N_TOK, dtype=torch.long, device=emb.device)], 1)
+            mf = m.to(emb.dtype)
+            allowed = (self.allowed[None, None] & m.bool()[:, None, None, :]) | self.eye[None, None]
+            add = torch.zeros(allowed.shape, dtype=torch.float32, device=emb.device).masked_fill(~allowed, -1e9)
+            h = torch.cat([emb, tail], 1)
+            pe = lm.rotary_emb(h, position_ids.long()[:, None, :])
+            for li, layer in enumerate(lm.layers[:lm.config.num_hidden_layers]):
+                lin = lm.config.layer_types[li] == "linear_attention"
+                h = layer(h, position_embeddings=pe, attention_mask=mf if lin else add, position_ids=None,
+                          past_key_values=None, use_cache=False)
+            h = lm.norm(h)
+            proj, u = jev.head(h[:, -N_TOK:].float(), state, c)
+        return jev.code_head(proj.float()) + jev.code_wide(u.float())
+
+
+class SourceDecoderNet(nn.Module):
+    """ImageCodec.decode with a source: codes [B, 128] + text_guidance [B, 77, 768] + source [B, 3, 512, 512] in [0, 1]
+    + task id [B] -> image [B, 3, 512, 512] fp32"""
+
+    def __init__(self, codebook, decoder):
+        super().__init__()
+        self.register_buffer("codebook", codebook, persistent=False)
+        self.decoder = decoder
+
+    def forward(self, codes, text_guidance, source, task):
+        z = self.codebook[codes.long()].float().permute(0, 2, 1).unsqueeze(2)
+        _LOWP[0] = True
+        try:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                return self.decoder(z, text_guidance.float(), source.float(), task.long()).float()
+        finally:
+            _LOWP[0] = False
+
+
+def example_i2i(instruction="Edit the image: Convert this image into a clean modern anime illustration, keep the "
+                            "same composition."):
+    """a left-padded image-to-image prefix -> (ids, mask, image_pos [1, I2I_P], positions [3, I2I_P + N_TOK]) int32"""
+    from jeveration.backbone import load_text_tokenizer
+    from jeveration.prompts import SourcePromptTokenizer
+    tok = load_text_tokenizer(None)
+    sp = SourcePromptTokenizer(tok)
+    assert (len(sp.head_ids), len(sp.mid_ids), len(sp.tail_ids)) == (I2I_HEAD, I2I_MID, 9)
+    ins = sp.encode(instruction)
+    pad, img_pos, pos = i2i_layout(len(ins))
+    row = sp.head_ids + [0] * N_VIS + sp.mid_ids + ins + sp.tail_ids
+    ids = torch.full((1, I2I_P), tok.pad_token_id, dtype=torch.int32)
+    mask = torch.zeros((1, I2I_P), dtype=torch.int32)
+    ids[0, pad:] = torch.tensor(row, dtype=torch.int32)
+    mask[0, pad:] = 1
+    return ids, mask, img_pos[None], pos

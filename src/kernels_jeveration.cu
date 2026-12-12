@@ -153,3 +153,117 @@ void launch_jeveration_to_rgba(const float* image, unsigned char* rgba, int H, i
   const int HW = H * W;
   k_jev_to_rgba<<<(HW + 255) / 256, 256, 0, (cudaStream_t)stream>>>(image, rgba, HW);
 }
+
+namespace
+{
+__device__ inline float bicubic(float x)
+{
+  constexpr float a = -0.5f; // PIL
+  x = fabsf(x);
+  if(x < 1.f)
+    return ((a + 2.f) * x - (a + 3.f)) * x * x + 1.f;
+  if(x < 2.f)
+    return (((x - 5.f) * x + 8.f) * x - 4.f) * a;
+  return 0.f;
+}
+
+// output pixel o of an axis resized from n to m (scale n/m), PIL's window: centre (o+0.5)*scale,
+// support 2*max(scale,1), weights normalised over the in-range taps
+struct Taps
+{
+  int lo, hi;
+  float center, inv;
+};
+__device__ inline Taps taps(int o, int n, int m)
+{
+  const float scale = (float)n / (float)m;
+  const float fs = fmaxf(scale, 1.f);
+  const float c = ((float)o + 0.5f) * scale;
+  const float sup = 2.f * fs;
+  return {max(0, (int)floorf(c - sup + 0.5f)), min(n, (int)floorf(c + sup + 0.5f)), c, 1.f / fs};
+}
+
+__global__ void k_jev_fit_source(
+    const unsigned char* in, int W, int H, size_t pitch, unsigned char* out, int S, int RW, int RH,
+    int ox, int oy)
+{
+  const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+  if(x >= S || y >= S)
+    return;
+  const Taps tx = taps(x + ox, W, RW), ty = taps(y + oy, H, RH);
+  float acc[3] = {0, 0, 0}, wsum = 0;
+  for(int sy = ty.lo; sy < ty.hi; ++sy)
+  {
+    const float wy = bicubic(((float)sy + 0.5f - ty.center) * ty.inv);
+    if(wy == 0.f)
+      continue;
+    const unsigned char* row = in + (size_t)sy * pitch;
+    for(int sx = tx.lo; sx < tx.hi; ++sx)
+    {
+      const float w = wy * bicubic(((float)sx + 0.5f - tx.center) * tx.inv);
+      const uchar4 p = reinterpret_cast<const uchar4*>(row)[sx];
+      acc[0] += w * p.x;
+      acc[1] += w * p.y;
+      acc[2] += w * p.z;
+      wsum += w;
+    }
+  }
+  const float inv = wsum != 0.f ? 1.f / wsum : 0.f;
+  uchar4 o;
+  o.x = (unsigned char)fminf(fmaxf(rintf(acc[0] * inv), 0.f), 255.f);
+  o.y = (unsigned char)fminf(fmaxf(rintf(acc[1] * inv), 0.f), 255.f);
+  o.z = (unsigned char)fminf(fmaxf(rintf(acc[2] * inv), 0.f), 255.f);
+  o.w = 255;
+  reinterpret_cast<uchar4*>(out)[(size_t)y * S + x] = o;
+}
+
+__global__ void k_jev_copy_source(const unsigned char* in, size_t pitch, unsigned char* out, int S)
+{
+  const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+  if(x >= S || y >= S)
+    return;
+  uchar4 p = reinterpret_cast<const uchar4*>(in + (size_t)y * pitch)[x];
+  p.w = 255;
+  reinterpret_cast<uchar4*>(out)[(size_t)y * S + x] = p;
+}
+
+__global__ void k_jev_source_to_unit(const unsigned char* rgba, const int* task, float* out, int HW)
+{
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if(i >= HW)
+    return;
+  const uchar4 p = reinterpret_cast<const uchar4*>(rgba)[i];
+  float v[3] = {(float)p.x, (float)p.y, (float)p.z};
+  if(*task == 3)
+  {
+    // numpy: float64 products and sums each rounded (no FMA), round half to even, clip
+    const double y = __dadd_rn(__dadd_rn(__dmul_rn(0.299, p.x), __dmul_rn(0.587, p.y)), __dmul_rn(0.114, p.z));
+    v[0] = v[1] = v[2] = (float)fmin(fmax(rint(y), 0.0), 255.0);
+  }
+  for(int c = 0; c < 3; ++c)
+    out[(size_t)c * HW + i] = __fdiv_rn(v[c], 255.f);
+}
+}
+
+void launch_jeveration_fit_source(
+    const unsigned char* rgba, int W, int H, size_t pitch, unsigned char* out, int S, void* stream)
+{
+  const dim3 block(16, 16), grid((S + 15) / 16, (S + 15) / 16);
+  if(W == S && H == S)
+  {
+    k_jev_copy_source<<<grid, block, 0, (cudaStream_t)stream>>>(rgba, pitch, out, S);
+    return;
+  }
+  // images.load_square: shorter side to S, sizes rounded, crop offsets floored
+  const double s = (double)S / (double)(W < H ? W : H);
+  const int RW = W < H ? S : (int)fmax((double)S, nearbyint(W * s));
+  const int RH = W < H ? (int)fmax((double)S, nearbyint(H * s)) : S;
+  k_jev_fit_source<<<grid, block, 0, (cudaStream_t)stream>>>(
+      rgba, W, H, pitch, out, S, RW, RH, (RW - S) / 2, (RH - S) / 2);
+}
+
+void launch_jeveration_source_to_unit(
+    const unsigned char* rgba, const int* decoder_task, float* out, int HW, void* stream)
+{
+  k_jev_source_to_unit<<<(HW + 255) / 256, 256, 0, (cudaStream_t)stream>>>(rgba, decoder_task, out, HW);
+}
