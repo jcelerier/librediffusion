@@ -212,6 +212,8 @@ jeveration_i2i_texts(int task, const std::string& caption, int wording)
   }
   if(task == kJevColorize)
     return {kColorizeWordings[wording], kColorizeWordings[wording]};
+  if(task == kJevStyle)
+    return {kStylePrefix + caption, caption};
   std::string ins = (task == kJevHed ? kHedWordings : kDepthWordings)[wording];
   ins.replace(ins.find("{cap}"), 5, caption);
   return {ins, caption};

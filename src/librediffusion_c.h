@@ -1373,8 +1373,8 @@ librediffusion_jeveration_last_error(librediffusion_jeveration_handle h);
 
 /* Tokenizes and encodes the prompt (cached; no-op if unchanged). Returns the number of prompt
  * tokens used (at most 128; 0 when unchanged), or -1. With an image-to-image task it is the caption
- * of hed / depth (returns the instruction's token count) and is kept but unused by the style tasks
- * and colorize, which read fixed instructions. */
+ * of hed / depth and the instruction of STYLE (returns the instruction's token count); kept but
+ * unused by anime / ghibli / watercolor and colorize, which read fixed instructions. */
 LIBREDIFFUSION_API int LIBREDIFFUSION_CALL
 librediffusion_jeveration_set_prompt(librediffusion_jeveration_handle h, const char* prompt);
 
@@ -1408,7 +1408,9 @@ typedef enum
   LIBREDIFFUSION_JEVERATION_WATERCOLOR = 3,
   LIBREDIFFUSION_JEVERATION_COLORIZE = 4,   /* the source is converted to grey first */
   LIBREDIFFUSION_JEVERATION_HED = 5,        /* source: a soft edge map, white on black; + caption */
-  LIBREDIFFUSION_JEVERATION_DEPTH = 6       /* source: a depth map, bright = near; + caption */
+  LIBREDIFFUSION_JEVERATION_DEPTH = 6,      /* source: a depth map, bright = near; + caption */
+  LIBREDIFFUSION_JEVERATION_STYLE = 7       /* style transfer, the prompt as instruction: anime /
+                                               ghibli / watercolor with their trained sentence */
 } librediffusion_jeveration_task;
 
 /* Selects the task (default TEXT_TO_IMAGE). wording 0..2: which of the trained instruction wordings

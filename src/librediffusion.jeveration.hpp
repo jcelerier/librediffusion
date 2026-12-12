@@ -44,6 +44,7 @@ enum JeverationTask : int
   kJevColorize,
   kJevHed,
   kJevDepth,
+  kJevStyle,
   kJevTaskCount
 };
 

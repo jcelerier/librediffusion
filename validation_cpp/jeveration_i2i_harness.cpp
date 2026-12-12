@@ -453,7 +453,39 @@ int main(int argc, char** argv)
     cudaFree(dev);
     write_sheet(O + "/wide_source_anime.png", {x.data()}, S);
     printf("[source] 768x432 host == device (pitched) %s %s\n", x == y ? "yes" : "no", gate(s1 && s2 && x == y));
-    const bool bad_task = librediffusion_jeveration_set_task(h2, 7, 0) == LIBREDIFFUSION_ERROR_INVALID_ARGUMENT;
+    // STYLE with a style's trained sentence is that style: same prefix, same image
+    const char* sentences[3]
+        = {"Convert this image into a clean modern anime illustration, keep the same composition.",
+           "Transform this photo into a Studio Ghibli style anime illustration, keep the same composition "
+           "and subjects.",
+           "Repaint this entire image as a loose watercolor painting on paper: soft washes, bleeding edges, "
+           "visible paper texture, light pencil lines. Keep the same composition, people and objects in the "
+           "same places."};
+    for(int i = 0; i < 3; i++)
+    {
+      const int task = LIBREDIFFUSION_JEVERATION_ANIME + i;
+      std::vector<int32_t> a_ids(398), a_mask(398), a_pos(398), a_rot(3 * 526), a_clip(77), a_dt(1);
+      auto b_ids = a_ids, b_mask = a_mask, b_pos = a_pos, b_rot = a_rot, b_clip = a_clip, b_dt = a_dt;
+      librediffusion_jeveration_tokenize_i2i(h2, task, 0, "", a_ids.data(), a_mask.data(), a_pos.data(),
+                                             a_rot.data(), a_clip.data(), a_dt.data());
+      librediffusion_jeveration_tokenize_i2i(h2, LIBREDIFFUSION_JEVERATION_STYLE, 0, sentences[i], b_ids.data(),
+                                             b_mask.data(), b_pos.data(), b_rot.data(), b_clip.data(), b_dt.data());
+      const bool tok = a_ids == b_ids && a_mask == b_mask && a_pos == b_pos && a_rot == b_rot && a_clip == b_clip
+                       && a_dt == b_dt;
+      librediffusion_jeveration_set_seed(h2, 11);
+      librediffusion_jeveration_set_task(h2, task, 0);
+      librediffusion_jeveration_set_source(h2, src.data(), S, S);
+      librediffusion_jeveration_generate(h2, x.data());
+      librediffusion_jeveration_set_task(h2, LIBREDIFFUSION_JEVERATION_STYLE, 0);
+      librediffusion_jeveration_set_prompt(h2, sentences[i]);
+      librediffusion_jeveration_generate(h2, y.data());
+      printf("[style] task %d == STYLE + its sentence: tokens %s, image %s %s\n", task, tok ? "yes" : "no",
+             x == y ? "yes" : "no", gate(tok && x == y));
+    }
+    librediffusion_jeveration_set_prompt(h2, "turn this into a charcoal drawing");
+    librediffusion_jeveration_generate(h2, x.data());
+    write_sheet(O + "/style_free_charcoal.png", {src.data(), x.data()}, S);
+    const bool bad_task = librediffusion_jeveration_set_task(h2, 8, 0) == LIBREDIFFUSION_ERROR_INVALID_ARGUMENT;
     printf("[api] unknown task rejected %s\n", gate(bad_task));
     librediffusion_jeveration_destroy(h2);
   }

@@ -78,7 +78,7 @@ librediffusion_error_t run(librediffusion_jeveration_handle h, const char* what,
 // ready to generate: a prompt for text-to-image, a source for image-to-image
 bool can_generate(librediffusion_jeveration_handle h)
 {
-  if(h->task == kJevTextToImage && !h->have_prompt)
+  if((h->task == kJevTextToImage || h->task == kJevStyle) && !h->have_prompt)
   {
     h->error = "generate: no prompt set";
     return false;
@@ -233,14 +233,15 @@ int librediffusion_jeveration_set_prompt(librediffusion_jeveration_handle h, con
     return 0;
   h->prompt = prompt;
   h->have_prompt = true;
-  // the style tasks and colorize read fixed instructions
-  if(h->task != kJevTextToImage && h->task != kJevHed && h->task != kJevDepth && h->tokens_ready)
+  // anime / ghibli / watercolor and colorize read fixed instructions
+  if(h->task != kJevTextToImage && h->task != kJevHed && h->task != kJevDepth && h->task != kJevStyle
+     && h->tokens_ready)
     return 0;
   int n = -1;
   const auto err = run(h, "set_prompt", [&] { n = refresh_tokens(h); });
   if(err != LIBREDIFFUSION_SUCCESS)
   {
-    if(h->task == kJevTextToImage)
+    if(h->task == kJevTextToImage || h->task == kJevStyle)
       h->have_prompt = false;
     return -1;
   }
