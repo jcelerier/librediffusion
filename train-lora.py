@@ -263,12 +263,14 @@ def build_runtime_lora_unet(wrapped_unet, unet_model, onnx_path, engine_path,
 
 def parse_args():
     p = argparse.ArgumentParser(description="Export TensorRT engines (daydream API) for the C++ engine")
-    p.add_argument("-t", "--type", choices=["sd15", "sdxl", "klein", "flux3", "img2img-turbo"], default="sd15",
+    p.add_argument("-t", "--type", choices=["sd15", "sdxl", "klein", "flux3", "img2img-turbo", "jeveration"], default="sd15",
                    help="sd15/sdxl: this script's native diffusers export. img2img-turbo: GaParmar "
                         "pix2pix-turbo skip-VAE (1-step, sd-turbo base; --model = a pretrained name "
                         "like edge_to_image, or a path to a *.pkl). klein: FLUX.2-klein 4B or 9B "
                         "(dispatches to the vendored klein export scripts in ./src/streamdiffusion/klein/; "
-                        "needs the unified venv with diffusers Flux2 + nvidia-modelopt).")
+                        "needs the unified venv with diffusers Flux2 + nvidia-modelopt). jeveration: "
+                        "Jeveration text-to-image, 512x512 batch 1 (--model = the HF weights repo or a "
+                        "local dir with jeveration.pt + decoder512.pt).")
     p.add_argument("--klein-scripts-dir",
                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                         "src", "streamdiffusion", "klein"),
@@ -276,6 +278,9 @@ def parse_args():
     p.add_argument("--flux3-ref", default=os.environ.get("FLUX3_REF", ""),
                    help="flux3 only: a github.com/black-forest-labs/flux-3-image-klein checkout to "
                         "export from instead of the vendored copy")
+    p.add_argument("--jeveration-ref", default=os.environ.get("JEVERATION_REF", ""),
+                   help="jeveration only: a github.com/Carol-lyh/Jeveration checkout to export from "
+                        "instead of the vendored copy")
     p.add_argument("--klein-quality", choices=["speed", "quality", "both"], default="both",
                    help="klein/flux3: speed=fp8 transformer, quality=bf16, both")
     p.add_argument("--weight-streaming", action="store_true",
@@ -365,6 +370,7 @@ def parse_args():
     a = p.parse_args()
     if a.model is None:
         a.model = ("black-forest-labs/FLUX.2-klein-4B" if a.type == "klein"
+                   else JEVERATION_REPO if a.type == "jeveration"
                    else "SimianLuo/LCM_Dreamshaper_v7")
     # librediffusion fork: square --min/--max-resolution act as shortcuts that set both
     # axes when the per-axis flags aren't given.
@@ -381,6 +387,8 @@ def parse_args():
         p.error("--unet / --unet-timestep-scale only apply to --type sd15/sdxl")
     if a.type == "flux3" and a.lora_specs:
         p.error("--type flux3 does not take LoRAs yet")
+    if a.type == "jeveration" and a.lora_specs:
+        p.error("--type jeveration does not take LoRAs")
     if a.type == "klein" and any(s.runtime for s in a.lora_specs):
         p.error("--type klein bakes its LoRAs into the transformer; :runtime is not supported")
     # klein has its own native geometry (320x576) and the sd15/sdxl resolution defaults are meaningless
@@ -735,6 +743,80 @@ def export_flux3(args):
     print(f"[flux3] DONE -> bundle at {out}")
 
 
+JEVERATION_REPO = "linlinlinlinsdada/Jeveration"
+JEVERATION_REVISION = "48c66dceebe76fbfa588072547d5360f8029ee29"
+
+
+def export_jeveration(args):
+    """Jeveration text-to-image: static batch-1 512x512 engines (decide / clip_text / decoder) + the
+    random-state tables + the Qwen3.5 tokenizer, staged into --output. The upstream inference package is
+    vendored (src/streamdiffusion/jeveration/upstream); --jeveration-ref overrides it."""
+    import subprocess, shutil, time
+    sd = os.path.join(os.path.dirname(os.path.abspath(__file__)), "src", "streamdiffusion", "jeveration")
+    out = os.path.abspath(args.output)
+    onnx_dir, eng_dir = out + "_onnx-jeveration", out + "_engine-jeveration"
+    os.makedirs(out, exist_ok=True)
+    if os.path.isdir(args.model):
+        weights, revision = os.path.abspath(args.model), None
+    else:
+        from huggingface_hub import snapshot_download
+        revision = JEVERATION_REVISION if args.model == JEVERATION_REPO else None
+        weights = snapshot_download(args.model, revision=revision,
+                                    allow_patterns=["jeveration.pt", "decoder512.pt", "config.json"])
+    for f in ("jeveration.pt", "decoder512.pt"):
+        if not os.path.exists(os.path.join(weights, f)):
+            raise SystemExit(f"[jeveration] {f} not found in {weights}")
+    env = dict(os.environ, JEV_WEIGHTS_DIR=weights, JEV_ONNX_DIR=onnx_dir, JEV_ENGINE_DIR=eng_dir,
+               JEV_OPT_LEVEL=str(args.builder_optimization_level), KLEIN_HW_COMPAT=args.hw_compat)
+    if args.jeveration_ref:
+        env["JEVERATION_REF"] = os.path.abspath(args.jeveration_ref)
+    else:
+        env.pop("JEVERATION_REF", None)
+
+    def run(script, *a):
+        cmd = [sys.executable, os.path.join(sd, script), *a]
+        print(f"[jeveration] $ {' '.join(cmd)}")
+        if subprocess.run(cmd, env=env).returncode != 0:
+            raise SystemExit(f"[jeveration] {script} failed")
+
+    t0 = time.time()
+    # one process per graph: the 4B backbone and the codec never share the GPU
+    run("export_jeveration.py", "--which", "aux")
+    run("export_jeveration.py", "--which", "codec")
+    run("export_jeveration.py", "--which", "decide")
+    run("build_jeveration_engines.py", "--which", "all")
+    files = ["decide.engine", "clip_text.engine", "decoder.engine", "random_state.safetensors", "tokenizer.json"]
+    for f in files:
+        shutil.move(os.path.join(eng_dir, f), os.path.join(out, f))
+    shutil.rmtree(onnx_dir, ignore_errors=True)
+    import importlib.util
+    ref = env.get("JEVERATION_REF") or os.path.join(sd, "upstream")
+    spec = importlib.util.spec_from_file_location("_jev_config", os.path.join(ref, "jeveration", "config.py"))
+    cfg = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cfg)
+    pin = lambda r: f"{r[0]}@{r[1]}"
+    write_manifest(out, {
+        "model_type": "jeveration",
+        "model_family": "jeveration",
+        "weights": (f"{args.model}@{revision}" if revision else args.model),
+        "base_model": pin(cfg.BACKBONE),
+        "decoder": pin(cfg.TATITOK),
+        "clip_text": pin(cfg.CLIP_TEXT),
+        "resolution": {"width": cfg.IMAGE_SIZE, "height": cfg.IMAGE_SIZE},
+        "batch": {"min": 1, "opt": 1, "max": 1},
+        "prompt_tokens": cfg.MAX_PROMPT_TOKENS,
+        "codes": cfg.NUM_CODES,
+        "codebook_size": cfg.CODEBOOK_SIZE,
+        "precision": "bf16",
+        "builder_optimization_level": args.builder_optimization_level,
+        "hw_compat": args.hw_compat,
+        "features": {"controlnet": False, "ipadapter": False, "v2v": False, "rife": False},
+    })
+    for f in sorted(os.listdir(out)):
+        print(f"[jeveration]   {f}  {os.path.getsize(os.path.join(out, f))/1e6:.1f} MB")
+    print(f"[jeveration] DONE in {time.time() - t0:.0f}s -> bundle at {out}")
+
+
 def build_rife(args, out_dir, width=1024, height=1024):
     """Build a RIFE engine whose profile includes this bundle's frame size."""
     import subprocess
@@ -862,6 +944,9 @@ def main():
         return
     if args.type == "img2img-turbo":
         export_img2img_turbo(args)
+        return
+    if args.type == "jeveration":
+        export_jeveration(args)
         return
     device = torch.device("cuda")
     dtype = torch.float16
