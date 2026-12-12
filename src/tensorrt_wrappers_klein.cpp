@@ -1,4 +1,4 @@
-/** FLUX.2-klein-4B TensorRT wrappers implementation. */
+/** FLUX.2-klein TensorRT wrappers implementation. */
 #include "tensorrt_wrappers_klein.hpp"
 
 #include "model_cache.hpp"
@@ -13,12 +13,14 @@ namespace librediffusion
 namespace
 {
 std::unique_ptr<nvinfer1::IExecutionContext>
-makeContext(std::shared_ptr<CachedTensorRTEngine>& eng, const std::string& path)
+makeContext(std::shared_ptr<CachedTensorRTEngine>& eng, const std::string& path, bool user_memory = false)
 {
   eng = getCachedEngine(path);
   if(!eng || !eng->isValid())
     throw std::runtime_error("klein: failed to load engine: " + path);
-  auto ctx = std::unique_ptr<nvinfer1::IExecutionContext>(eng->createExecutionContext());
+  auto ctx = std::unique_ptr<nvinfer1::IExecutionContext>(eng->createExecutionContext(
+      user_memory ? nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED
+                  : nvinfer1::ExecutionContextAllocationStrategy::kSTATIC));
   if(!ctx)
     throw std::runtime_error("klein: failed to create context: " + path);
   return ctx;
@@ -96,12 +98,26 @@ nvinfer1::Dims dims_rope(int L)
 }
 } // namespace
 
+int64_t KleinContext::device_memory_size() const
+{
+  return cached_engine_->getEngine()->getDeviceMemorySizeV2();
+}
+
+void KleinContext::set_device_memory(void* ptr, int64_t bytes)
+{
+  context_->setDeviceMemoryV2(ptr, bytes);
+}
+
 // ---------------- Flux2Transformer ----------------
-Flux2TransformerWrapper::Flux2TransformerWrapper(const std::string& p) { loadEngine(p); }
+Flux2TransformerWrapper::Flux2TransformerWrapper(const std::string& p, bool user_memory)
+{
+  user_memory_ = user_memory;
+  loadEngine(p);
+}
 Flux2TransformerWrapper::~Flux2TransformerWrapper() = default;
 void Flux2TransformerWrapper::loadEngine(const std::string& p)
 {
-  context_ = makeContext(cached_engine_, p);
+  context_ = makeContext(cached_engine_, p, user_memory_);
   requireTypes(
       *cached_engine_, p,
       {{"hidden_states", nvinfer1::DataType::kBF16},
@@ -110,16 +126,20 @@ void Flux2TransformerWrapper::loadEngine(const std::string& p)
        {"img_ids", nvinfer1::DataType::kFLOAT},
        {"txt_ids", nvinfer1::DataType::kFLOAT},
        {"velocity", nvinfer1::DataType::kBF16}});
+  const auto d = cached_engine_->getEngine()->getTensorShape("encoder_hidden_states");
+  if(d.nbDims != 3 || d.d[2] <= 0)
+    throw std::runtime_error("klein: transformer needs a fixed text embedding width: " + p);
+  text_width_ = static_cast<int>(d.d[2]);
 }
 
 void Flux2TransformerWrapper::forward(
     const __nv_bfloat16* hidden_states, const __nv_bfloat16* encoder_hidden_states,
     const float* timestep, const float* img_ids, const float* txt_ids,
-    __nv_bfloat16* velocity, int batch, int Lp, int Lt, int D, cudaStream_t stream)
+    __nv_bfloat16* velocity, int batch, int Lp, int Lt, cudaStream_t stream)
 {
   auto* c = context_.get();
   bindIn(c, "hidden_states", hidden_states, dims3(batch, Lp, 128));
-  bindIn(c, "encoder_hidden_states", encoder_hidden_states, dims3(batch, Lt, D));
+  bindIn(c, "encoder_hidden_states", encoder_hidden_states, dims3(batch, Lt, text_width_));
   bindIn(c, "timestep", timestep, dims1(batch));
   bindIn(c, "img_ids", img_ids, dims3(batch, Lp, 4));
   bindIn(c, "txt_ids", txt_ids, dims3(batch, Lt, 4));
@@ -173,11 +193,15 @@ void Flux3TransformerWrapper::forward(
 }
 
 // ---------------- Qwen3Encoder ----------------
-Qwen3EncoderWrapper::Qwen3EncoderWrapper(const std::string& p) { loadEngine(p); }
+Qwen3EncoderWrapper::Qwen3EncoderWrapper(const std::string& p, bool user_memory)
+{
+  user_memory_ = user_memory;
+  loadEngine(p);
+}
 Qwen3EncoderWrapper::~Qwen3EncoderWrapper() = default;
 void Qwen3EncoderWrapper::loadEngine(const std::string& p)
 {
-  context_ = makeContext(cached_engine_, p);
+  context_ = makeContext(cached_engine_, p, user_memory_);
   requireTypes(
       *cached_engine_, p,
       {{"input_ids", nvinfer1::DataType::kINT64},
@@ -192,17 +216,24 @@ void Qwen3EncoderWrapper::forward(
   auto* c = context_.get();
   bindIn(c, "input_ids", input_ids, dims2(batch, Lt));
   bindIn(c, "attention_mask", attention_mask, dims2(batch, Lt));
+  const auto out = c->getTensorShape("encoder_hidden_states");
+  if(out.nbDims != 3 || out.d[0] != batch || out.d[1] != Lt || out.d[2] != D)
+    throw std::runtime_error("klein: Qwen output shape does not match the transformer text embedding");
   bindOut(c, "encoder_hidden_states", encoder_hidden_states);
   if(!c->enqueueV3(stream))
     throw std::runtime_error("klein: qwen enqueueV3 failed");
 }
 
 // ---------------- KleinVAEEncoder ----------------
-KleinVAEEncoderWrapper::KleinVAEEncoderWrapper(const std::string& p) { loadEngine(p); }
+KleinVAEEncoderWrapper::KleinVAEEncoderWrapper(const std::string& p, bool user_memory)
+{
+  user_memory_ = user_memory;
+  loadEngine(p);
+}
 KleinVAEEncoderWrapper::~KleinVAEEncoderWrapper() = default;
 void KleinVAEEncoderWrapper::loadEngine(const std::string& p)
 {
-  context_ = makeContext(cached_engine_, p);
+  context_ = makeContext(cached_engine_, p, user_memory_);
   requireTypes(*cached_engine_, p, {{"image", nvinfer1::DataType::kBF16}, {"latent", nvinfer1::DataType::kBF16}});
 }
 void KleinVAEEncoderWrapper::encode(
@@ -216,11 +247,15 @@ void KleinVAEEncoderWrapper::encode(
 }
 
 // ---------------- KleinVAEDecoder ----------------
-KleinVAEDecoderWrapper::KleinVAEDecoderWrapper(const std::string& p) { loadEngine(p); }
+KleinVAEDecoderWrapper::KleinVAEDecoderWrapper(const std::string& p, bool user_memory)
+{
+  user_memory_ = user_memory;
+  loadEngine(p);
+}
 KleinVAEDecoderWrapper::~KleinVAEDecoderWrapper() = default;
 void KleinVAEDecoderWrapper::loadEngine(const std::string& p)
 {
-  context_ = makeContext(cached_engine_, p);
+  context_ = makeContext(cached_engine_, p, user_memory_);
   requireTypes(*cached_engine_, p, {{"latent", nvinfer1::DataType::kBF16}, {"image", nvinfer1::DataType::kBF16}});
 }
 void KleinVAEDecoderWrapper::decode(

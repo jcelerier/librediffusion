@@ -247,6 +247,28 @@ void launch_klein_euler_axpy(void* x, const void* v, float dt, long N, void* str
   k_euler_axpy<<<blocks, threads, 0, s>>>((bf16*)x, (const bf16*)v, dt, N);
 }
 
+// Base-model classifier-free guidance and a single Euler update (no intermediate velocity buffer).
+__global__ void k_cfg_euler(bf16* x, const bf16* cond, const bf16* uncond, float scale, float dt, long N)
+{
+  long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if(idx >= N) return;
+  float u = __bfloat162float(uncond[idx]);
+  // Diffusers combines the BF16 transformer outputs before the scheduler's fp32 update.
+  float diff = __bfloat162float(__float2bfloat16(__bfloat162float(cond[idx]) - u));
+  float scaled = __bfloat162float(__float2bfloat16(scale * diff));
+  float guided = __bfloat162float(__float2bfloat16(u + scaled));
+  x[idx] = __float2bfloat16(__bfloat162float(x[idx]) + dt * guided);
+}
+
+void launch_klein_cfg_euler(void* x, const void* cond, const void* uncond, float scale, float dt,
+                            long N, void* stream_ptr)
+{
+  constexpr int threads = 256;
+  int blocks = (int)((N + threads - 1) / threads);
+  k_cfg_euler<<<blocks, threads, 0, (cudaStream_t)stream_ptr>>>(
+      (bf16*)x, (const bf16*)cond, (const bf16*)uncond, scale, dt, N);
+}
+
 // ---- lerp: out = (1-t)*a + t*b  (bf16, fp32 accumulate) — flow-match img2img start blend --------
 __global__ void k_lerp(bf16* out, const bf16* a, const bf16* b, float t, long N)
 {
@@ -441,25 +463,6 @@ void launch_klein_ref_ids(void* out, int Th, int Tw, float t_offset, void* strea
   int threads = 256;
   int blocks = (int)((total + threads - 1) / threads);
   k_ref_ids<<<blocks, threads, 0, s>>>((float*)out, Th, Tw, t_offset);
-}
-
-// concatenate two packed token sequences along the sequence dim:
-// a [B, La, C] , b [B, Lb, C] -> out [B, La+Lb, C]   (B==1 in streaming)
-__global__ void k_concat_seq_bf16(const bf16* a, const bf16* b, bf16* out, long Na, long Nb)
-{
-  long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  long tot = Na + Nb;
-  if(idx >= tot) return;
-  out[idx] = (idx < Na) ? a[idx] : b[idx - Na];
-}
-void launch_klein_concat_seq(const void* a, const void* b, void* out, long Na, long Nb,
-                             void* stream_ptr)
-{
-  cudaStream_t s = (cudaStream_t)stream_ptr;
-  long tot = Na + Nb;
-  int threads = 256;
-  int blocks = (int)((tot + threads - 1) / threads);
-  k_concat_seq_bf16<<<blocks, threads, 0, s>>>((const bf16*)a, (const bf16*)b, (bf16*)out, Na, Nb);
 }
 
 // ---- FLUX.3 flow-map Euler on an fp32 state ---------------------------------------------------

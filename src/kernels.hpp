@@ -151,6 +151,8 @@ void launch_klein_bn(const void* in, void* out, const void* mean, const void* st
 void launch_klein_img_ids(void* out, int Th, int Tw, void* stream_ptr);
 void launch_klein_txt_ids(void* out, int Lt, void* stream_ptr);
 void launch_klein_euler_axpy(void* x, const void* v, float dt, long N, void* stream_ptr);
+void launch_klein_cfg_euler(void* x, const void* cond, const void* uncond, float scale, float dt,
+                            long N, void* stream_ptr);
 // out = (1-t)*a + t*b (bf16) — flow-match img2img start blend
 void launch_klein_lerp(void* out, const void* a, const void* b, float t, long N, void* stream_ptr);
 // inpaint per-step blend: x = mask*x + (1-mask)*(sigma_next*noise + (1-sigma_next)*ref); mask per-token [Lp]
@@ -163,7 +165,6 @@ void launch_klein_chw_to_rgba_u8(const void* in, void* out, int H, int W, void* 
 // Streaming / reference image:
 void launch_klein_rgba_u8_to_chw_m1p1(const void* in, void* out, int H, int W, void* stream_ptr);
 void launch_klein_ref_ids(void* out, int Th, int Tw, float t_offset, void* stream_ptr);
-void launch_klein_concat_seq(const void* a, const void* b, void* out, long Na, long Nb, void* stream_ptr);
 // FLUX.3: x(fp32) += bf16(dt*v); xb = bf16(x)
 void launch_flux3_euler(void* x, void* xb, const void* v, float dt, long N, void* stream_ptr);
 

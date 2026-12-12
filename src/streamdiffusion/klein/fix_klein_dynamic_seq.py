@@ -16,8 +16,10 @@ This is the transformer analogue of fix_qwen_complex.py and MUST run after expor
 build_klein_engines.py (which now builds the transformer from transformer_dynseq/model.onnx).
 Path overrides (env KLEIN_ONNX_DIR) for train-lora --type klein; standalone use unchanged.
 """
+import json
 import os as _os
 import shutil
+from collections import defaultdict
 from pathlib import Path
 import onnx
 from onnx import numpy_helper
@@ -40,9 +42,14 @@ _W = int(_os.environ.get("KLEIN_WIDTH", "320"))
 _H = int(_os.environ.get("KLEIN_HEIGHT", "576"))
 _LT = int(_os.environ.get("KLEIN_TEXT_LEN", "512"))
 BAKED = int(_os.environ.get("KLEIN_BAKED_SEQ") or (_H // 16) * (_W // 16) + _LT)
-# 50 = 5 double blocks x2 + 20 single blocks x2: a property of the architecture, not of the
-# resolution, so it stays fixed when the geometry changes.
-EXPECT = int(_os.environ.get("KLEIN_BAKED_COUNT", "50"))
+# Two RoPE reshapes (Q and K) per double/single block: 50 for 4B, 64 for 9B.
+if "KLEIN_BAKED_COUNT" in _os.environ:
+    EXPECT = int(_os.environ["KLEIN_BAKED_COUNT"])
+elif "KLEIN_MODEL_DIR" in _os.environ:
+    cfg = json.loads((Path(_os.environ["KLEIN_MODEL_DIR"]) / "transformer/config.json").read_text())
+    EXPECT = 2 * (cfg["num_layers"] + cfg["num_single_layers"])
+else:
+    EXPECT = 50  # standalone 4B default
 
 DST_DIR.mkdir(parents=True, exist_ok=True)
 # hardlink the external weight files so the new model.onnx resolves them (basename refs, same dir).
@@ -60,6 +67,20 @@ for f in SRC_DIR.iterdir():
 print(f"loading {SRC} WITHOUT external data (only inline tensors materialized)...")
 m = onnx.load(str(SRC), load_external_data=False)
 g = m.graph
+users = defaultdict(list)
+for node in g.node:
+    for pos, arg in enumerate(node.input):
+        users[arg].append((node, pos))
+
+
+def only_reshape_targets(value):
+    """A matching integer outside a reshape shape expression must not be rewritten."""
+    return bool(users[value]) and all(
+        (node.op_type == "Reshape" and pos == 1)
+        or (node.op_type in ("Unsqueeze", "Cast") and pos == 0 and only_reshape_targets(node.output[0]))
+        or (node.op_type == "Concat" and only_reshape_targets(node.output[0]))
+        for node, pos in users[value])
+
 
 n_fixed = 0
 for node in g.node:
@@ -76,6 +97,8 @@ for node in g.node:
         except Exception:
             continue
         if arr.dtype.kind in "iu" and arr.size == 1 and int(arr.flatten()[0]) == BAKED:
+            if not only_reshape_targets(node.output[0]):
+                continue
             new = np.zeros_like(arr)  # 0 => Reshape copies input dim (allowzero=0)
             nt = numpy_helper.from_array(new, name=t.name)
             t.CopyFrom(nt)
@@ -85,8 +108,8 @@ print(f"rewrote {n_fixed} inline Constant({BAKED}) -> 0")
 # n_fixed==0 is OK: the modelopt fp8-calib export is already fully dynamic (no baked 1232) -> passthrough
 # (the saved model == input, which build_one_fp8 builds into a dynamic [720..1440] engine). The bf16
 # legacy export bakes exactly EXPECT(=50). Any OTHER count means Lp/Lt changed -> fail loudly.
-assert n_fixed in (0, EXPECT), \
-    f"expected 0 (already-dynamic) or {EXPECT} baked Constant({BAKED}), got {n_fixed} (Lp/Lt changed? set KLEIN_BAKED_SEQ/COUNT)"
+if n_fixed not in (0, EXPECT):
+    raise ValueError(f"expected 0 or {EXPECT} baked RoPE shape constants {BAKED}, got {n_fixed}")
 if n_fixed == 0:
     print(f"  (0 baked literals -> ONNX already dynamic; passthrough copy to {DST_DIR.name})")
 
@@ -94,7 +117,8 @@ if n_fixed == 0:
 bad = sum(1 for node in g.node if node.op_type == "Reshape"
           and next((a.i for a in node.attribute if a.name == "allowzero"), 0) != 0)
 print(f"Reshape nodes with allowzero!=0: {bad} (must be 0)")
-assert bad == 0
+if bad:
+    raise ValueError("unexpected Reshape allowzero=1: cannot use zero for dynamic dimensions")
 
 print(f"saving -> {DST} (model proto only; external weights referenced via hardlink)...")
 onnx.save_model(m, str(DST), save_as_external_data=False)
