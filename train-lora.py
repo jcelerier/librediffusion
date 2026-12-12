@@ -115,20 +115,23 @@ class LoraSpec:
         # librediffusion: "repo|weight_name" picks a specific file inside an HF LoRA repo
         # (e.g. ByteDance/Hyper-SD|Hyper-SD15-4steps-lora.safetensors). load_lora forwards
         # weight_name= to diffusers. Distinct '|' separator avoids the path:floatweight ':' clash.
-        wn = None
-        if "|" in spec:
-            spec, wn = spec.split("|", 1)
         # "PATH:runtime" -> runtime-scalable (engine gets a lora_scale slot); "PATH:0.8" -> baked weight.
+        # The suffix ends the whole spec, so it is read before splitting off "|weight_name".
+        weight, runtime = 1.0, False
         if ":" in spec:
             last = spec.rfind(":")
             suffix = spec[last + 1:]
             if suffix == "runtime":
-                return cls(path=spec[:last], weight=1.0, weight_name=wn, runtime=True)
-            try:
-                return cls(path=spec[:last], weight=float(suffix), weight_name=wn)
-            except ValueError:
-                pass
-        return cls(path=spec, weight=1.0, weight_name=wn)
+                spec, runtime = spec[:last], True
+            else:
+                try:
+                    spec, weight = spec[:last], float(suffix)
+                except ValueError:
+                    pass
+        wn = None
+        if "|" in spec:
+            spec, wn = spec.split("|", 1)
+        return cls(path=spec, weight=weight, weight_name=wn, runtime=runtime)
 
 
 def _resolve_weights_file(spec):
