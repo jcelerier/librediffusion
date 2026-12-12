@@ -1348,15 +1348,18 @@ LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
 librediffusion_flux3_encode_reference(
     librediffusion_flux3_handle h, const unsigned char* rgba, int th, int tw, void* cond_out);
 
-/* ===================== Jeveration text-to-image =====================
+/* ===================== Jeveration text-to-image / image-to-image =====================
  * One decision pass (Qwen3.5-4B backbone) samples 128 image codes from a per-frame random state;
  * a code decoder renders them at 512x512 with the prompt's CLIP text guidance. Prompt tokens and
- * text guidance are cached per prompt. Calls on one handle must not overlap. */
+ * text guidance are cached per prompt. Calls on one handle must not overlap.
+ * Image-to-image (set_task): the source frame's visual tokens (Qwen3.5 vision tower) prefix the
+ * decision pass, and a source-conditioned decoder renders the codes; per frame: vision + decide +
+ * decoder. Its engines load on the first image-to-image call. */
 typedef struct librediffusion_jeveration* librediffusion_jeveration_handle;
 
 /* bundle_dir holds decide.engine clip_text.engine decoder.engine random_state.safetensors
- * tokenizer.json (+ bundle.json, model_type "jeveration"). Returns NULL on failure
- * (librediffusion_last_create_error). */
+ * tokenizer.json (+ bundle.json, model_type "jeveration"), and for image-to-image vision.engine
+ * decide_i2i.engine source_decoder.engine. Returns NULL on failure (librediffusion_last_create_error). */
 LIBREDIFFUSION_API librediffusion_jeveration_handle LIBREDIFFUSION_CALL
 librediffusion_jeveration_create(const char* bundle_dir, int device);
 
@@ -1368,7 +1371,9 @@ LIBREDIFFUSION_API const char* LIBREDIFFUSION_CALL
 librediffusion_jeveration_last_error(librediffusion_jeveration_handle h);
 
 /* Tokenizes and encodes the prompt (cached; no-op if unchanged). Returns the number of prompt
- * tokens used (at most 128; 0 when unchanged), or -1. */
+ * tokens used (at most 128; 0 when unchanged), or -1. With an image-to-image task it is the caption
+ * of hed / depth (returns the instruction's token count) and is kept but unused by the style tasks
+ * and colorize, which read fixed instructions. */
 LIBREDIFFUSION_API int LIBREDIFFUSION_CALL
 librediffusion_jeveration_set_prompt(librediffusion_jeveration_handle h, const char* prompt);
 
@@ -1393,7 +1398,49 @@ librediffusion_jeveration_set_cuda_graph(librediffusion_jeveration_handle h, int
 LIBREDIFFUSION_API void LIBREDIFFUSION_CALL
 librediffusion_jeveration_dims(librediffusion_jeveration_handle h, int* H, int* W);
 
-/* One image into host RGBA uint8 [512*512*4]. Needs set_prompt. */
+/* Tasks of librediffusion_jeveration_set_task. */
+typedef enum
+{
+  LIBREDIFFUSION_JEVERATION_TEXT_TO_IMAGE = 0,
+  LIBREDIFFUSION_JEVERATION_ANIME = 1,      /* style transfer of a photo */
+  LIBREDIFFUSION_JEVERATION_GHIBLI = 2,
+  LIBREDIFFUSION_JEVERATION_WATERCOLOR = 3,
+  LIBREDIFFUSION_JEVERATION_COLORIZE = 4,   /* the source is converted to grey first */
+  LIBREDIFFUSION_JEVERATION_HED = 5,        /* source: a soft edge map, white on black; + caption */
+  LIBREDIFFUSION_JEVERATION_DEPTH = 6       /* source: a depth map, bright = near; + caption */
+} librediffusion_jeveration_task;
+
+/* Selects the task (default TEXT_TO_IMAGE). wording 0..2: which of the trained instruction wordings
+ * hed / depth / colorize use (0 = the reference default; ignored by the others). Loads the
+ * image-to-image engines on first use: LIBREDIFFUSION_ERROR_FILE_NOT_FOUND when the bundle has none,
+ * OUT_OF_MEMORY when they don't fit even after releasing the text-to-image decide engine (it is
+ * reloaded, releasing the image-to-image ones if needed, when TEXT_TO_IMAGE is selected again). */
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_set_task(librediffusion_jeveration_handle h, int task, int wording);
+
+LIBREDIFFUSION_API int LIBREDIFFUSION_CALL
+librediffusion_jeveration_get_task(librediffusion_jeveration_handle h);
+
+/* 1 when the bundle has the image-to-image engines. */
+LIBREDIFFUSION_API int LIBREDIFFUSION_CALL
+librediffusion_jeveration_has_image_to_image(librediffusion_jeveration_handle h);
+
+/* The image-to-image source: RGBA uint8 of any size, tightly packed [height*width*4] (alpha
+ * ignored). The library fits it to 512x512 (shorter side to 512 with an antialiased bicubic filter,
+ * centre crop; a 512x512 source is used as is) and keeps it until the next call; colorize takes its
+ * luma. Copied before returning. */
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_set_source(
+    librediffusion_jeveration_handle h, const unsigned char* rgba, int width, int height);
+
+/* As set_source from device memory (4-byte aligned, written before the call: it is read on the
+ * handle's own stream) with a row pitch in bytes (0: width*4); complete when the call returns. */
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_set_source_dev(
+    librediffusion_jeveration_handle h, const void* rgba_dev, int width, int height, size_t pitch);
+
+/* One image into host RGBA uint8 [512*512*4]. Needs set_prompt (text-to-image) or set_source
+ * (image-to-image). */
 LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
 librediffusion_jeveration_generate(librediffusion_jeveration_handle h, unsigned char* rgba_out);
 
@@ -1402,7 +1449,7 @@ LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
 librediffusion_jeveration_generate_dev(librediffusion_jeveration_handle h, void* rgba_dev);
 
 /* Seams for validation, host pointers. The decide/encode_text/decode seams overwrite the cached
- * prompt: call set_prompt again before generate.
+ * tokens; the next generate re-encodes them.
  * tokenize: ids/mask [145] (left padded), clip_ids [77]; returns the prompt token count or -1.
  * encode_text: clip_ids [77] -> text_guidance [77*768].
  * random_state: state [128*64], t [1] for a frame seed.
@@ -1436,6 +1483,41 @@ LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
 librediffusion_jeveration_decode(
     librediffusion_jeveration_handle h, const int32_t* codes, const float* text_guidance,
     float* image, unsigned char* rgba_out);
+
+/* Image-to-image seams, host pointers; they overwrite the cached tokens / source like the above.
+ * tokenize_i2i: ids/mask/image_pos [398] (left padded prefix: chat head, 256 visual-token slots,
+ *   <|vision_end|>, instruction, chat tail; image_pos = visual token index or -1), positions
+ *   [3*526] rotary (t,h,w) of the prefix then the 128 decision tokens, clip_ids [77] of the decoder
+ *   text, decoder_task [1]; returns the instruction token count or -1.
+ * prepare_source: RGBA [height*width*4] -> the source [3*512*512] in [0,1] (gray: luma).
+ * vision: source [3*512*512] -> visual tokens [256*2560] (bf16 values).
+ * decide_i2i: the tokenize_i2i outputs, vis [256*2560] (rounded to bf16), state [128*64], t [1]
+ *   -> logits [128*8192].
+ * decode_source: codes [128], text_guidance [77*768], source [3*512*512], decoder_task (1 hed,
+ *   2 depth, 3 colorize, 4 style) -> image [3*512*512] (unclamped) and/or rgba [512*512*4]. */
+LIBREDIFFUSION_API int LIBREDIFFUSION_CALL
+librediffusion_jeveration_tokenize_i2i(
+    librediffusion_jeveration_handle h, int task, int wording, const char* caption, int32_t* ids,
+    int32_t* mask, int32_t* image_pos, int32_t* positions, int32_t* clip_ids, int32_t* decoder_task);
+
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_prepare_source(
+    librediffusion_jeveration_handle h, const unsigned char* rgba, int width, int height, int gray,
+    float* source);
+
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_vision(librediffusion_jeveration_handle h, const float* source, float* vis);
+
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_decide_i2i(
+    librediffusion_jeveration_handle h, const int32_t* ids, const int32_t* mask,
+    const int32_t* image_pos, const int32_t* positions, const float* vis, const float* state,
+    const float* t, float* logits);
+
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_decode_source(
+    librediffusion_jeveration_handle h, const int32_t* codes, const float* text_guidance,
+    const float* source, int decoder_task, float* image, unsigned char* rgba_out);
 
 /* ===================== RIFE frame interpolation (SHARED/model-agnostic) =====================
  * RIFE operates on decoded RGB frames AFTER any pipeline's decode step, so it multiplies the

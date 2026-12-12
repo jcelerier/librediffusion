@@ -269,8 +269,9 @@ def parse_args():
                         "like edge_to_image, or a path to a *.pkl). klein: FLUX.2-klein 4B or 9B "
                         "(dispatches to the vendored klein export scripts in ./src/streamdiffusion/klein/; "
                         "needs the unified venv with diffusers Flux2 + nvidia-modelopt). jeveration: "
-                        "Jeveration text-to-image, 512x512 batch 1 (--model = the HF weights repo or a "
-                        "local dir with jeveration.pt + decoder512.pt).")
+                        "Jeveration text-to-image + image-to-image, 512x512 batch 1 (--model = the HF "
+                        "weights repo or a local dir with jeveration.pt + decoder512.pt + "
+                        "source_decoder512.pt).")
     p.add_argument("--klein-scripts-dir",
                    default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                         "src", "streamdiffusion", "klein"),
@@ -281,6 +282,9 @@ def parse_args():
     p.add_argument("--jeveration-ref", default=os.environ.get("JEVERATION_REF", ""),
                    help="jeveration only: a github.com/Carol-lyh/Jeveration checkout to export from "
                         "instead of the vendored copy")
+    p.add_argument("--jeveration-t2i-only", action="store_true",
+                   help="jeveration only: skip the image-to-image engines (vision / decide_i2i / "
+                        "source_decoder, ~10 GB)")
     p.add_argument("--klein-quality", choices=["speed", "quality", "both"], default="both",
                    help="klein/flux3: speed=fp8 transformer, quality=bf16, both")
     p.add_argument("--weight-streaming", action="store_true",
@@ -748,13 +752,15 @@ JEVERATION_REVISION = "48c66dceebe76fbfa588072547d5360f8029ee29"
 
 
 def export_jeveration(args):
-    """Jeveration text-to-image: static batch-1 512x512 engines (decide / clip_text / decoder) + the
+    """Jeveration: static batch-1 512x512 engines, text-to-image (decide / clip_text / decoder) and,
+    unless --jeveration-t2i-only, image-to-image (vision / decide_i2i / source_decoder), + the
     random-state tables + the Qwen3.5 tokenizer, staged into --output. The upstream inference package is
     vendored (src/streamdiffusion/jeveration/upstream); --jeveration-ref overrides it."""
     import subprocess, shutil, time
     sd = os.path.join(os.path.dirname(os.path.abspath(__file__)), "src", "streamdiffusion", "jeveration")
     out = os.path.abspath(args.output)
     onnx_dir, eng_dir = out + "_onnx-jeveration", out + "_engine-jeveration"
+    i2i = not args.jeveration_t2i_only
     os.makedirs(out, exist_ok=True)
     if os.path.isdir(args.model):
         weights, revision = os.path.abspath(args.model), None
@@ -762,8 +768,9 @@ def export_jeveration(args):
         from huggingface_hub import snapshot_download
         revision = JEVERATION_REVISION if args.model == JEVERATION_REPO else None
         weights = snapshot_download(args.model, revision=revision,
-                                    allow_patterns=["jeveration.pt", "decoder512.pt", "config.json"])
-    for f in ("jeveration.pt", "decoder512.pt"):
+                                    allow_patterns=["jeveration.pt", "decoder512.pt", "config.json"]
+                                    + (["source_decoder512.pt"] if i2i else []))
+    for f in ("jeveration.pt", "decoder512.pt") + (("source_decoder512.pt",) if i2i else ()):
         if not os.path.exists(os.path.join(weights, f)):
             raise SystemExit(f"[jeveration] {f} not found in {weights}")
     env = dict(os.environ, JEV_WEIGHTS_DIR=weights, JEV_ONNX_DIR=onnx_dir, JEV_ENGINE_DIR=eng_dir,
@@ -784,8 +791,13 @@ def export_jeveration(args):
     run("export_jeveration.py", "--which", "aux")
     run("export_jeveration.py", "--which", "codec")
     run("export_jeveration.py", "--which", "decide")
-    run("build_jeveration_engines.py", "--which", "all")
+    run("build_jeveration_engines.py", "--which", "t2i")
     files = ["decide.engine", "clip_text.engine", "decoder.engine", "random_state.safetensors", "tokenizer.json"]
+    if i2i:
+        for w in ("vision", "source_decoder", "decide_i2i"):
+            run("export_jeveration.py", "--which", w)
+        run("build_jeveration_engines.py", "--which", "i2i")
+        files += ["vision.engine", "decide_i2i.engine", "source_decoder.engine"]
     for f in files:
         shutil.move(os.path.join(eng_dir, f), os.path.join(out, f))
     shutil.rmtree(onnx_dir, ignore_errors=True)
@@ -810,7 +822,10 @@ def export_jeveration(args):
         "precision": "bf16",
         "builder_optimization_level": args.builder_optimization_level,
         "hw_compat": args.hw_compat,
-        "features": {"controlnet": False, "ipadapter": False, "v2v": False, "rife": False},
+        "features": {"controlnet": False, "ipadapter": False, "v2v": False, "rife": False,
+                     "image_to_image": i2i},
+        **({"image_to_image": {"tasks": ["anime", "ghibli", "watercolor", "colorize", "hed", "depth"],
+                               "prefix_tokens": 4 + 256 + 1 + cfg.MAX_PROMPT_TOKENS + 9}} if i2i else {}),
     })
     for f in sorted(os.listdir(out)):
         print(f"[jeveration]   {f}  {os.path.getsize(os.path.join(out, f))/1e6:.1f} MB")

@@ -204,7 +204,7 @@ instead. The weights are under the FLUX Kommunity License.
   512x512 or larger give the best results.
 - Bundles always ship RIFE. Expect ~24 GB with `both`.
 
-### Jeveration (text-to-image)
+### Jeveration (text-to-image, image-to-image)
 
 Jeveration decides all 128 codes of an image in one pass of a Qwen3.5-4B backbone, from a random
 state drawn per frame, and decodes them with a 512-px TA-TiTok decoder that reads the prompt's CLIP
@@ -218,9 +218,19 @@ image every frame) or advancing per frame.
 train-lora.py --type jeveration --output engines/jeveration
 ```
 
+Image-to-image (`librediffusion_jeveration_set_task` + `set_source`): anime / ghibli / watercolor
+style transfer, colorize, and hed / depth from a supplied edge or depth map plus a caption
+(`set_prompt`). Per frame the source goes through `vision.engine` (the Qwen3.5 vision tower), whose
+256 tokens fill a static left-padded prefix of `decide_i2i.engine`, and `source_decoder.engine`
+renders the codes with the source: ~16.5 fps on a 4090 from a changing source. These engines load on
+first use (~10 GB more; on out-of-memory the text-to-image decide engine is released, and reloaded
+when text-to-image is selected again); without them the bundle stays text-to-image only.
+`--jeveration-t2i-only` skips them.
+
 `--model` defaults to the `linlinlinlinsdada/Jeveration` weights (pinned revision) and also takes a
-local folder holding `jeveration.pt` and `decoder512.pt`; Qwen3.5-4B, the TA-TiTok VQ-128 tokenizer
-and the CLIP ViT-L/14-336 text tower are fetched from the Hub at the revisions Jeveration pins. The
+local folder holding `jeveration.pt`, `decoder512.pt` and `source_decoder512.pt`; Qwen3.5-4B, the
+TA-TiTok VQ-128 tokenizer and the CLIP ViT-L/14-336 text tower are fetched from the Hub at the
+revisions Jeveration pins. The
 Jeveration inference package is vendored under `src/streamdiffusion/jeveration/upstream` (Apache-2.0);
 `--jeveration-ref` exports from a checkout of github.com/Carol-lyh/Jeveration instead.
 

@@ -181,7 +181,7 @@ set_target_properties(flux3_harness PROPERTIES
 )
 
 # Jeveration text-to-image: seams vs the Python goldens, and sustained fps.
-foreach(_t jeveration_harness jeveration_fps_harness)
+foreach(_t jeveration_harness jeveration_fps_harness jeveration_i2i_harness)
   add_executable(${_t} ${_t}.cpp)
   target_include_directories(${_t} PRIVATE
     ${LRD_SRC_DIR} ${CMAKE_CURRENT_SOURCE_DIR}

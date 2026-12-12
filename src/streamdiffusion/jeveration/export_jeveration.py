@@ -4,6 +4,12 @@
               -> logits[1,128,8192] fp32   (Qwen3.5-4B + folded LoRA + image head + code heads)
   clip_text : ids[1,77] int32 -> text_guidance[1,77,768] fp32
   decoder   : codes[1,128] int32, text_guidance[1,77,768] fp32 -> image[1,3,512,512] fp32
+  image-to-image (optional, lazily loaded by the runtime):
+  vision         : source[1,3,512,512] fp32 in [0,1] -> vis[1,256,2560] bf16   (Qwen3.5 vision tower + patchify)
+  decide_i2i     : input_ids[1,398] int32, attention_mask[1,398] int32, image_pos[1,398] int32, vis[1,256,2560] bf16,
+                   position_ids[3,526] int32, state[1,128,64] fp32, t[1] fp32 -> logits[1,128,8192] fp32
+  source_decoder : codes[1,128] int32, text_guidance[1,77,768] fp32, source[1,3,512,512] fp32, task[1] int32
+                   -> image[1,3,512,512] fp32
   aux       : random_state.safetensors (mask_emb [64], codebook_std [8192,64] fp32) + the Qwen3.5 tokenizer.json
 
 Env: JEV_WEIGHTS_DIR, JEV_ONNX_DIR (<name>/model.onnx), JEV_ENGINE_DIR (aux files), JEVERATION_REF.
@@ -61,6 +67,57 @@ def export_decide():
 
 
 @torch.no_grad()
+def export_decide_i2i():
+    jev = jc.load_jeveration()
+    torch.cuda.empty_cache()
+    jc.patch_lm_layers()
+    jc.patch_sdpa()
+    print("folded", jc.fold_lora(jev.lm))
+    net = jc.DecideI2INet(jev).eval()
+    ids, mask, img_pos, pos = jc.example_i2i()
+    g = torch.Generator().manual_seed(0)
+    vis = (torch.randn(1, jc.N_VIS, jev.hidden, generator=g) * 0.5).bfloat16()
+    args = (ids.cuda(), mask.cuda(), img_pos.cuda(), vis.cuda(), pos.cuda(), torch.randn(1, jc.N_TOK, 64, generator=g).cuda(),
+            torch.tensor([0.6]).cuda())
+    logits = net(*args)
+    assert torch.isfinite(logits).all(), "decide_i2i: non-finite logits"
+    export("decide_i2i", net, args, ["input_ids", "attention_mask", "image_pos", "vis", "position_ids", "state", "t"],
+           ["logits"])
+
+
+@torch.no_grad()
+def export_vision():
+    from jeveration.backbone import load_backbone
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    lm, visual = load_backbone(None, torch.bfloat16)
+    del lm
+    jc.patch_sdpa()
+    net = jc.VisionNet(visual.cuda().eval()).eval()
+    src = torch.rand(1, 3, 512, 512, generator=torch.Generator().manual_seed(0))
+    src = (src * 255).round() / 255
+    vis = net(src.cuda())
+    assert torch.isfinite(vis.float()).all(), "vision: non-finite tokens"
+    export("vision", net, (src.cuda(),), ["source"], ["vis"])
+
+
+@torch.no_grad()
+def export_source_decoder():
+    torch.backends.mha.set_fastpath_enabled(False)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    codebook, decoder = jc.load_source_decoder()
+    jc.patch_sdpa()
+    g = torch.Generator().manual_seed(0)
+    codes = torch.randint(0, codebook.shape[0], (1, jc.N_TOK), generator=g)
+    tg = torch.randn(1, jc.CLIP_LEN, 768, generator=g)
+    src = torch.rand(1, 3, 512, 512, generator=g)
+    task = torch.tensor([4], dtype=torch.int32)
+    export("source_decoder", jc.SourceDecoderNet(codebook, decoder).eval(),
+           (codes.int().cuda(), tg.cuda(), src.cuda(), task.cuda()), ["codes", "text_guidance", "source", "task"], ["image"])
+
+
+@torch.no_grad()
 def export_codec(which):
     torch.backends.mha.set_fastpath_enabled(False)
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -99,7 +156,8 @@ def export_aux():
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--which", default="all", choices=["all", "decide", "codec", "clip_text", "decoder", "aux"])
+    ap.add_argument("--which", default="all", choices=["all", "decide", "codec", "clip_text", "decoder", "aux", "vision", "decide_i2i",
+                                                     "source_decoder", "i2i"])
     a = ap.parse_args()
     torch.set_grad_enabled(False)
     if a.which in ("all", "aux"):
@@ -108,3 +166,9 @@ if __name__ == "__main__":
         export_codec("all" if a.which in ("all", "codec") else a.which)
     if a.which in ("all", "decide"):
         export_decide()
+    if a.which in ("all", "i2i", "vision"):
+        export_vision()
+    if a.which in ("all", "i2i", "source_decoder"):
+        export_source_decoder()
+    if a.which in ("all", "i2i", "decide_i2i"):
+        export_decide_i2i()

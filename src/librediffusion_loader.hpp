@@ -220,6 +220,11 @@ public:
   LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_dims);
   LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_generate);
   LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_generate_dev);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_set_task);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_get_task);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_has_image_to_image);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_set_source);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_set_source_dev);
 
   /*=========================================================================*/
   /* RIFE frame interpolation (optional, model-agnostic)                     */
@@ -546,6 +551,11 @@ private:
     jeveration_dims = m_library.symbol<decltype(jeveration_dims)>("librediffusion_jeveration_dims");
     jeveration_generate = m_library.symbol<decltype(jeveration_generate)>("librediffusion_jeveration_generate");
     jeveration_generate_dev = m_library.symbol<decltype(jeveration_generate_dev)>("librediffusion_jeveration_generate_dev");
+    jeveration_set_task = m_library.symbol<decltype(jeveration_set_task)>("librediffusion_jeveration_set_task");
+    jeveration_get_task = m_library.symbol<decltype(jeveration_get_task)>("librediffusion_jeveration_get_task");
+    jeveration_has_image_to_image = m_library.symbol<decltype(jeveration_has_image_to_image)>("librediffusion_jeveration_has_image_to_image");
+    jeveration_set_source = m_library.symbol<decltype(jeveration_set_source)>("librediffusion_jeveration_set_source");
+    jeveration_set_source_dev = m_library.symbol<decltype(jeveration_set_source_dev)>("librediffusion_jeveration_set_source_dev");
 
     /*=====================================================================*/
     /* RIFE frame interpolation (optional)                                 */
