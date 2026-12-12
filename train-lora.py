@@ -115,20 +115,23 @@ class LoraSpec:
         # librediffusion: "repo|weight_name" picks a specific file inside an HF LoRA repo
         # (e.g. ByteDance/Hyper-SD|Hyper-SD15-4steps-lora.safetensors). load_lora forwards
         # weight_name= to diffusers. Distinct '|' separator avoids the path:floatweight ':' clash.
-        wn = None
-        if "|" in spec:
-            spec, wn = spec.split("|", 1)
         # "PATH:runtime" -> runtime-scalable (engine gets a lora_scale slot); "PATH:0.8" -> baked weight.
+        # The suffix ends the whole spec, so it is read before splitting off "|weight_name".
+        weight, runtime = 1.0, False
         if ":" in spec:
             last = spec.rfind(":")
             suffix = spec[last + 1:]
             if suffix == "runtime":
-                return cls(path=spec[:last], weight=1.0, weight_name=wn, runtime=True)
-            try:
-                return cls(path=spec[:last], weight=float(suffix), weight_name=wn)
-            except ValueError:
-                pass
-        return cls(path=spec, weight=1.0, weight_name=wn)
+                spec, runtime = spec[:last], True
+            else:
+                try:
+                    spec, weight = spec[:last], float(suffix)
+                except ValueError:
+                    pass
+        wn = None
+        if "|" in spec:
+            spec, wn = spec.split("|", 1)
+        return cls(path=spec, weight=weight, weight_name=wn, runtime=runtime)
 
 
 def _resolve_weights_file(spec):
@@ -263,7 +266,7 @@ def parse_args():
     p.add_argument("-t", "--type", choices=["sd15", "sdxl", "klein", "flux3", "img2img-turbo"], default="sd15",
                    help="sd15/sdxl: this script's native diffusers export. img2img-turbo: GaParmar "
                         "pix2pix-turbo skip-VAE (1-step, sd-turbo base; --model = a pretrained name "
-                        "like edge_to_image, or a path to a *.pkl). klein: FLUX.2-klein-4B "
+                        "like edge_to_image, or a path to a *.pkl). klein: FLUX.2-klein 4B or 9B "
                         "(dispatches to the vendored klein export scripts in ./src/streamdiffusion/klein/; "
                         "needs the unified venv with diffusers Flux2 + nvidia-modelopt).")
     p.add_argument("--klein-scripts-dir",
@@ -275,13 +278,17 @@ def parse_args():
                         "export from instead of the vendored copy")
     p.add_argument("--klein-quality", choices=["speed", "quality", "both"], default="both",
                    help="klein/flux3: speed=fp8 transformer, quality=bf16, both")
+    p.add_argument("--weight-streaming", action="store_true",
+                   help="klein: build the transformer and Qwen engines so a GPU too small to hold them "
+                        "streams their weights from host memory on every run, much slower than "
+                        "keeping them resident. Without it, loading fails when they do not fit.")
     p.add_argument("--hw-compat", choices=["none", "ampere_plus", "same_cc"], default="none",
                    dest="hw_compat",
                    help="TensorRT hardware compatibility. none=engine locked to the BUILD gpu's arch "
                         "(fastest/smallest, default). ampere_plus=portable across SM 8.0+ GPUs "
                         "(Ampere/Ada/Hopper/Blackwell) at ~5-15%% inference cost + larger engine. "
                         "same_cc=portable within the same compute capability.")
-    p.add_argument("-m", "--model", default="SimianLuo/LCM_Dreamshaper_v7")
+    p.add_argument("-m", "--model", help="Diffusers model repo or local snapshot")
     p.add_argument("-o", "--output", default="./engines")
     p.add_argument("-l", "--lora", action="append", dest="loras", default=[], metavar="PATH[:WEIGHT]")
     p.add_argument("--lora-scale", type=float, default=1.0)
@@ -356,6 +363,9 @@ def parse_args():
     p.add_argument("--rife", action="store_true",
                    help="also build rife_ifnet_fp16.plan (frame interpolation) into --output")
     a = p.parse_args()
+    if a.model is None:
+        a.model = ("black-forest-labs/FLUX.2-klein-4B" if a.type == "klein"
+                   else "SimianLuo/LCM_Dreamshaper_v7")
     # librediffusion fork: square --min/--max-resolution act as shortcuts that set both
     # axes when the per-axis flags aren't given.
     a.min_width = a.min_width if a.min_width is not None else a.min_resolution
@@ -385,17 +395,46 @@ def parse_args():
     return a
 
 
-def klein_fuse_loras(base_dir, specs, dst_prefix):
+def klein_model_key(model_dir):
+    """Fingerprint the Diffusers inputs, including mutable local snapshots and HF blob links."""
+    import hashlib
+    root = Path(model_dir)
+    digest = hashlib.sha256()
+    paths = [root / "model_index.json"]
+    for component in ("scheduler", "text_encoder", "tokenizer", "transformer", "vae"):
+        paths.extend(sorted((root / component).glob("*")))
+    for p in paths:
+        if p.is_file():
+            st = p.stat()
+            digest.update(repr((str(p.relative_to(root)), str(p.resolve()), st.st_size,
+                                st.st_mtime_ns, st.st_ctime_ns)).encode())
+    return digest.hexdigest()
+
+
+def klein_fuse_loras(base_dir, base_key, specs, dst_prefix):
     """Bake LoRAs into a klein snapshot that the klein scripts read like any other --model directory.
 
-    Only the transformer is rewritten; every other entry is a symlink into base_dir, so this costs one
-    transformer (~7.7 GB) and not a whole snapshot. The directory name carries a hash of the base and
-    the LoRA list: a different list gets a fresh snapshot, and with it a fresh calibration, since the
-    calibration reuse check keys on the model dir."""
+    Only the transformer is rewritten. The other Diffusers components link to the base when the
+    OS permits it. Hash the converted adapter tensors, not just their names:
+    replacing a local file or updating a Hub revision must invalidate the fusion and calibration."""
     import hashlib, json, shutil
     from diffusers import Flux2KleinPipeline
-    key = json.dumps({"base": os.path.realpath(base_dir), "loras": [vars(s) for s in specs]},
-                     sort_keys=True)
+    adapters = []
+    for s in specs:
+        kw = {"weight_name": s.weight_name} if s.weight_name else {}
+        # The pinned Flux2 loader converts AI-toolkit diffusion_model.{double,single}_blocks,
+        # including the shared A and split B of the published adapter's fused QKV projections.
+        sd, metadata = Flux2KleinPipeline.lora_state_dict(s.path, return_lora_metadata=True, **kw)
+        if not sd or any(not k.startswith("transformer.") for k in sd):
+            raise ValueError(f"{s.path}: expected a non-empty transformer-only Klein LoRA")
+        digest = hashlib.sha256()
+        for k, t in sorted(sd.items()):
+            digest.update(repr((k, str(t.dtype), tuple(t.shape))).encode())
+            digest.update(t.contiguous().reshape(-1).view(torch.uint8).numpy())
+        adapters.append((s, sd, metadata, digest.hexdigest()))
+    key = json.dumps({"base": base_key, "loras": [
+        {**vars(s), "sha256": digest, "metadata": metadata} for s, _, metadata, digest in adapters
+    ]}, sort_keys=True)
     dst = f"{dst_prefix}-{hashlib.sha256(key.encode()).hexdigest()[:12]}"
     if os.path.exists(os.path.join(dst, "fused_loras.json")):
         print(f"[klein] reusing LoRA-fused snapshot {dst}")
@@ -403,28 +442,41 @@ def klein_fuse_loras(base_dir, specs, dst_prefix):
 
     pipe = Flux2KleinPipeline.from_pretrained(base_dir, text_encoder=None, tokenizer=None, vae=None,
                                               torch_dtype=torch.bfloat16)
-    for i, s in enumerate(specs):
-        kw = {"weight_name": s.weight_name} if s.weight_name else {}
-        # Everything else in the snapshot is shared with the base, so a LoRA that also adapts the text
-        # encoder cannot be honoured here; refuse it rather than drop half of it.
-        sd = Flux2KleinPipeline.lora_state_dict(s.path, **kw)
-        sd = sd[0] if isinstance(sd, tuple) else sd
-        foreign = sorted({k.split(".", 1)[0] for k in sd if not k.startswith("transformer.")})
-        if foreign:
-            raise SystemExit(f"[klein] LoRA {s.path} adapts {foreign}, only transformer LoRAs are supported")
+    for i, (s, sd, metadata, _) in enumerate(adapters):
         name = f"lora{i}"
-        pipe.load_lora_weights(s.path, adapter_name=name, **kw)
-        pipe.fuse_lora(components=["transformer"], adapter_names=[name], lora_scale=s.weight)
-        print(f"[klein] fused LoRA {s.path} (weight_name={s.weight_name}) @ {s.weight}")
-    pipe.unload_lora_weights()
+        pipe.load_lora_into_transformer(sd, transformer=pipe.transformer, metadata=metadata,
+                                        adapter_name=name, _pipeline=pipe)
+        # PEFT can warn and ignore unmatched keys. Require every converted A/B target to have
+        # received the named adapter before baking it into a snapshot labeled as adapted.
+        targets = {k.removeprefix("transformer.").rsplit(".lora_", 1)[0]
+                   for k in sd if ".lora_A." in k or ".lora_B." in k}
+        for path in targets:
+            mod = pipe.transformer.get_submodule(path)
+            for side in ("lora_A", "lora_B"):
+                key = f"transformer.{path}.{side}.weight"
+                loaded = getattr(mod, side)
+                if key not in sd or name not in loaded or loaded[name].weight.shape != sd[key].shape:
+                    raise ValueError(f"{s.path}: {key} was not loaded into {path}")
+        if not targets:
+            raise ValueError(f"{s.path}: no transformer LoRA weights")
+        pipe.fuse_lora(components=["transformer"], adapter_names=[name], lora_scale=s.weight,
+                       safe_fusing=True)
+        if any(name not in pipe.transformer.get_submodule(p).merged_adapters for p in targets):
+            raise RuntimeError(f"{s.path}: PEFT did not merge every converted projection")
+        pipe.unload_lora_weights()
+        print(f"[klein] fused {len(targets)} projections from {s.path} @ {s.weight}")
 
     tmp = dst + ".partial"
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
     pipe.transformer.save_pretrained(os.path.join(tmp, "transformer"))
-    for entry in os.listdir(base_dir):
-        if entry != "transformer":
-            os.symlink(os.path.realpath(os.path.join(base_dir, entry)), os.path.join(tmp, entry))
+    for entry in ("model_index.json", "scheduler", "text_encoder", "tokenizer", "vae"):
+        src, dest = Path(base_dir, entry).resolve(), Path(tmp, entry)
+        try:
+            dest.symlink_to(src, target_is_directory=src.is_dir())
+        except OSError:
+            # Windows without symlink privileges: copy only the required Diffusers components.
+            (shutil.copytree if src.is_dir() else shutil.copy2)(src, dest)
     with open(os.path.join(tmp, "fused_loras.json"), "w") as f:
         f.write(key)
     shutil.rmtree(dst, ignore_errors=True)
@@ -435,33 +487,43 @@ def klein_fuse_loras(base_dir, specs, dst_prefix):
 
 
 def export_klein(args):
-    """FLUX.2-klein-4B export: dispatch to the klein scripts (reference run for the calibration and the
+    """FLUX.2-klein export: dispatch to the klein scripts (reference run for the calibration and the
     VAE constants -> export ONNX -> build TRT -> FP8 calib -> stage a node-ready bundle). Runs in THIS
     interpreter's venv (the unified venv has diffusers Flux2 + nvidia-modelopt), driving the scripts'
     paths via env-var overrides. --output is the final bundle dir (gets the *.plan + tokenizer.json +
     bn_*.bin + rife the score node loads). Everything comes from the model and this repo: no external
     activation dumps, no prebuilt-engine reference dir."""
-    import subprocess, shutil, glob as _glob
+    import json, subprocess, shutil
+    from huggingface_hub import snapshot_download
     sd = args.klein_scripts_dir
     out = os.path.abspath(args.output)
     onnx_dir = out + "_onnx-klein"
     eng_dir = out + "_engine-klein"
     calib_dir = out + "_calib-klein"
     os.makedirs(out, exist_ok=True)
-    _hf_hub = os.path.join(os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")), "hub")
-    model_dir = args.model if os.path.isdir(args.model) else (
-        _glob.glob(os.path.join(_hf_hub, "models--black-forest-labs--FLUX.2-klein-4B", "snapshots", "*")) or [""])[0]
-    if not model_dir or not os.path.isdir(model_dir):
-        raise SystemExit(
-            "[klein] FLUX.2-klein-4B not found. Pass --model with a local snapshot dir, or download it "
-            "first:\n  hf download black-forest-labs/FLUX.2-klein-4B "
-            "--exclude flux-2-klein-4b.safetensors\n(the single-file .safetensors is not used by this "
-            "export; excluding it saves 7.3 GB)")
-    base_model_dir = model_dir
+    model_dir = (os.path.abspath(args.model) if os.path.isdir(args.model) else
+                 snapshot_download(args.model, allow_patterns=[
+                     "model_index.json", "scheduler/*", "text_encoder/*", "tokenizer/*",
+                     "transformer/*", "vae/*"]))
+    root = Path(model_dir)
+    index = json.loads((root / "model_index.json").read_text())
+    if index["_class_name"] != "Flux2KleinPipeline":
+        raise ValueError(f"{model_dir}: expected Flux2KleinPipeline, got {index['_class_name']}")
+    distilled = index.get("is_distilled", False)  # matches Flux2KleinPipeline's default
+    config = json.loads((root / "transformer/config.json").read_text())
+    context_dim = config["joint_attention_dim"]
+    qwen = json.loads((root / "text_encoder/config.json").read_text())
+    if context_dim != 3 * qwen["hidden_size"] or qwen["num_hidden_layers"] < 27:
+        raise ValueError("Klein requires Qwen hidden layers 9, 18, 27 stacked to joint_attention_dim")
+    if config["in_channels"] != 128 or config.get("guidance_embeds", False):
+        raise ValueError("unsupported Klein transformer (expected 128 latent channels, no guidance embedding)")
+    base_key = klein_model_key(model_dir)
     if args.lora_specs:
-        model_dir = klein_fuse_loras(model_dir, args.lora_specs, out + "_model-klein")
+        model_dir = klein_fuse_loras(model_dir, base_key, args.lora_specs, out + "_model-klein")
     width = args.opt_width if args.resolution_explicit else 320
     height = args.opt_height if args.resolution_explicit else 576
+    if width <= 0 or height <= 0 or width % 16 or height % 16:
+        raise ValueError(f"Klein resolution must use positive multiples of 16, got {width}x{height}")
     lp = (height // 16) * (width // 16)
     print(f"[klein] {width}x{height} (Lp={lp}) model={model_dir}")
 
@@ -479,10 +541,20 @@ def export_klein(args):
                 raise SystemExit(f"{why}.\nRe-run with --klein-quality quality for the bf16 bundle.")
             print(f"{why} -- falling back to the bf16 transformer alone.")
             quality = "quality"
+    # The graph's image sequence is dynamic. Trace it at the legacy Klein size or smaller:
+    # retaining a 2K trace alongside the 9B weights exhausts a 24 GB GPU. Calibration and
+    # the TensorRT profile still use the requested resolution, including the full reference.
+    trace_lp = min(lp, 720)
     env = dict(os.environ, KLEIN_MODEL_DIR=model_dir, KLEIN_ONNX_DIR=onnx_dir, KLEIN_ENGINE_DIR=eng_dir,
-               KLEIN_CALIB_DIR=calib_dir,
+               KLEIN_CALIB_DIR=calib_dir, KLEIN_BASE_KEY=base_key, KLEIN_TEXT_LEN="512",
                KLEIN_WIDTH=str(width), KLEIN_HEIGHT=str(height),
+               KLEIN_TRACE_LP=str(trace_lp), KLEIN_BAKED_SEQ=str(trace_lp + 512),
+               KLEIN_BAKED_COUNT=str(2 * (config["num_layers"] + config["num_single_layers"])),
                KLEIN_HW_COMPAT=args.hw_compat)  # portable-engine flag honored by build_klein_engines/build_one_fp8
+    env["KLEIN_WEIGHT_STREAMING"] = "1" if args.weight_streaming else "0"
+    # Tracing beside the 9B weights does not fit 24 GB; calibration still runs on the GPU.
+    if context_dim > 7680:
+        env.setdefault("KLEIN_ONNX_DEVICE", "cpu")
     # A KLEIN_FP8_GOLD left in the caller's environment would silently redirect the FP8 calibration
     # at someone else's activation dump, which is the whole failure mode this path exists to remove.
     # Standalone export_klein_fp8_calib.py still honours it; a build driven from here does not.
@@ -505,15 +577,19 @@ def export_klein(args):
     calib_meta = os.path.join(calib_dir, "calib.json")
     reuse = False
     if os.path.exists(calib_meta):
-        import json as _json
         try:
-            prev = _json.loads(open(calib_meta).read())
-        except Exception:
+            prev = json.loads(Path(calib_meta).read_text())
+        except (OSError, ValueError):
             prev = {}
         # The tensors are geometry-specific, so reusing a calibration built at another resolution
         # would calibrate FP8 on activations the engine will never see.
         same = (prev.get("width"), prev.get("height"), prev.get("Lt")) == (width, height, 512)
-        if same and prev.get("model_dir") == model_dir:
+        if (same and prev.get("model_dir") == model_dir and prev.get("base_key") == base_key
+                and prev.get("capture_version") == 2
+                and prev.get("prompt_override") == env.get("KLEIN_CALIB_PROMPT")
+                and isinstance(prev.get("files"), dict) and prev["files"]
+                and all((p := Path(calib_dir, f)).is_file() and p.stat().st_size == size
+                        for f, size in prev["files"].items())):
             print(f"[klein] reusing calibration in {calib_dir}")
             reuse = True
         else:
@@ -521,6 +597,7 @@ def export_klein(args):
                   f"{prev.get('width')}x{prev.get('height')} / {prev.get('model_dir')}; "
                   f"regenerating for {width}x{height}")
     if not reuse:
+        Path(calib_meta).unlink(missing_ok=True)
         run("make_klein_calib.py")
 
     # 1. ONNX export (transformer bf16 + vae + qwen)
@@ -529,68 +606,47 @@ def export_klein(args):
     #     as COMPLEX128, which TRT rejects. fix_qwen_complex.py rewrites model.onnx -> model_fixed.onnx
     #     (which build_klein_engines.py's build_qwen consumes). REQUIRED before step 2.
     run("fix_qwen_complex.py")
-    # 1c. fix the transformer ONNX: torch.onnx tracing bakes the concatenated seq len (Lp+Lt) as 50
-    #     inline Constant RoPE-reshape literals -> TRT pins Lp STATIC (can't run the 2*Lp-token
-    #     ref-edit streaming path). fix_klein_dynamic_seq.py rewrites that literal to 0 ->
-    #     transformer_dynseq/, which build_klein_engines.py's build_transformer consumes. REQUIRED, or
-    #     the bf16 engine comes out single-image only.
+    # TorchScript can bake Lp+Lt into the per-block RoPE reshapes despite symbolic input axes.
+    # Remove that literal before building a profile that also accepts a full reference at 2*Lp.
     run("fix_klein_dynamic_seq.py")
     # 2. bf16 TRT engines (transformer/qwen/vae_decoder/vae_encoder)
     run("build_klein_engines.py", "--which", "all")
     # 3. FP8-calibrated transformer (speed) — modelopt calib -> ONNX, then build_one_fp8.py -> .plan
     if quality in ("speed", "both"):
         run("export_klein_fp8_calib.py")
-        # same static-720 fix for the fp8-calib ONNX (its own torch.onnx.export bakes 1232 too).
-        run("fix_klein_dynamic_seq.py", "transformer_fp8_calib", "transformer_fp8_calib_dynseq")
+        level = env.get("KLEIN_FP8_LEVEL", "all")
+        src_graph = "transformer_fp8_calib" + ("" if level == "all" else "_" + level)
+        run("fix_klein_dynamic_seq.py", src_graph, "transformer_fp8_calib_dynseq")
         fp8_onnx = os.path.join(onnx_dir, "transformer_fp8_calib_dynseq", "model.onnx")
         fp8_plan = os.path.join(eng_dir, "transformer_fp8_calib.plan")
         run("build_one_fp8.py", fp8_onnx, fp8_plan)
 
     # 4. stage the node-ready bundle: copy the canonical engines + side files into --output.
-    # Engines come from eng_dir; bn_*.bin / tokenizer.json from calib_dir (step 0 read them off the
-    # model), with klein/assets/ as the fallback. RIFE is vendored as ONNX and built into a .plan here
-    # (GPU-specific + honors --hw-compat).
-    ASSETS = os.path.join(sd, "assets")  # sd = --klein-scripts-dir (the vendored klein/ dir)
-    # Optional prebuilt-engine reference dirs (env): only used if a vendored asset is somehow missing.
-    REF = os.environ.get("KLEIN_ENGINE_REF", "")
-    RIFE_REF = os.environ.get("KLEIN_RIFE_REF", "")
-    def cp(src, srcdirs, dst=None):
-        for d in srcdirs:
-            if not d:
-                continue
-            s = os.path.join(d, src)
-            if os.path.exists(s):
-                shutil.copy2(s, os.path.join(out, dst or src)); print(f"[klein] staged {dst or src} (from {d})"); return True
-        print(f"[klein] WARNING missing {src} (looked in {srcdirs})"); return False
-    engines = ["qwen3_encoder_bf16.plan", "vae_decoder_bf16.plan", "vae_encoder_bf16.plan"]
+    # Never substitute tokenizer or BN data from another model or a previous build.
+    build_rife(args, eng_dir, width, height)
+    engines = ["qwen3_encoder_bf16.plan", "vae_decoder_bf16.plan", "vae_encoder_bf16.plan",
+               "rife_ifnet_fp16.plan"]
     if quality in ("quality", "both"):
         engines.append("transformer_bf16.plan")
     if quality in ("speed", "both"):
         engines.append("transformer_fp8_calib.plan")
     for f in engines:
-        cp(f, [eng_dir])
-    # calib_dir first: bn_mean/bn_std and tokenizer.json read off THIS model, so a fine-tune or a
-    # different snapshot gets its own constants instead of the vendored ones from the stock release.
-    for f in ["bn_mean.bin", "bn_std.bin", "tokenizer.json"]:
-        cp(f, [calib_dir, eng_dir, ASSETS, REF])
-    # RIFE: use a prebuilt .plan if present (eng_dir/legacy ref), else BUILD it from the vendored ONNX so
-    # the bundle is self-contained and the engine matches this GPU + --hw-compat.
-    if not cp("rife_ifnet_fp16.plan", [eng_dir, RIFE_REF, REF]):
-        build_rife(args, out)
-    # Fail here rather than at load time in the node: a bundle missing one engine looks fine on disk.
-    required = engines + ["bn_mean.bin", "bn_std.bin", "tokenizer.json", "rife_ifnet_fp16.plan"]
-    missing = [f for f in required if not os.path.exists(os.path.join(out, f))]
-    if missing:
-        raise SystemExit(f"[klein] incomplete bundle at {out}, missing: {', '.join(missing)}")
+        shutil.copy2(os.path.join(eng_dir, f), out)
+    for f in ("bn_mean.bin", "bn_std.bin", "tokenizer.json"):
+        shutil.copy2(os.path.join(calib_dir, f), out)
+    for f in ("transformer_bf16.plan", "transformer_fp8_calib.plan"):
+        if f not in engines:
+            Path(out, f).unlink(missing_ok=True)
     # introspection sidecar: the node reads this (no GPU) to show what loaded + its features.
     write_manifest(out, {
         "model_type": "klein",
         "model_family": "flux2",
-        # A non-directory --model always resolves to the cached FLUX.2-klein-4B snapshot (see above).
-        "base_model": base_model_dir if os.path.isdir(args.model) else "black-forest-labs/FLUX.2-klein-4B",
+        "base_model": args.model, "is_distilled": distilled,
+        "joint_attention_dim": context_dim,
+        "weight_streaming": args.weight_streaming,
         "loras": args.loras,
         "resolution": {"width": width, "height": height},
-        "denoising_steps": 2,
+        "denoising_steps": 2 if distilled else 20,
         "precision": ("fp8+bf16" if quality == "both"
                       else ("fp8" if quality == "speed" else "bf16")),
         "hw_compat": args.hw_compat,
@@ -679,9 +735,8 @@ def export_flux3(args):
     print(f"[flux3] DONE -> bundle at {out}")
 
 
-def build_rife(args, out_dir):
-    """Build <out_dir>/rife_ifnet_fp16.plan from the vendored ONNX with build_rife.py (single
-    'frames'[B,6,H,W] input, profile B[1-7] H/W[64-1024]); honors --hw-compat like the klein builders."""
+def build_rife(args, out_dir, width=1024, height=1024):
+    """Build a RIFE engine whose profile includes this bundle's frame size."""
     import subprocess
     rife_onnx = os.path.join(args.klein_scripts_dir, "assets", "rife_ifnet_fp16.onnx")
     if not os.path.exists(rife_onnx):
@@ -689,7 +744,9 @@ def build_rife(args, out_dir):
     plan = os.path.join(out_dir, "rife_ifnet_fp16.plan")
     print(f"[rife] building {plan} from {rife_onnx} ...")
     cmd = [sys.executable, os.path.join(args.klein_scripts_dir, "build_rife.py"), rife_onnx, plan]
-    r = subprocess.run(cmd, env=dict(os.environ, KLEIN_HW_COMPAT=args.hw_compat))
+    r = subprocess.run(cmd, env=dict(os.environ, KLEIN_HW_COMPAT=args.hw_compat,
+                                     RIFE_MAX_WIDTH=str(max(1024, width)),
+                                     RIFE_MAX_HEIGHT=str(max(1024, height))))
     if r.returncode != 0:
         raise SystemExit(f"[rife] build_rife.py failed (exit {r.returncode})")
 

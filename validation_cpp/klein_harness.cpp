@@ -109,23 +109,34 @@ int main(int argc, char** argv)
   auto bn_std = npy::load(gp("022_vae__bn_std"));                               // [128]
 
   int Lp = (int)init_noise.shape[1];
-  int Th = 36, Tw = 20;  // 320x576 -> latent 72x40 -> tokens 36x20
   int H = (int)img_gold.shape[0], W = (int)img_gold.shape[1];
+  const int Th = H / 16, Tw = W / 16;
+  if(H % 16 || W % 16 || Th * Tw != Lp)
+  {
+    fprintf(stderr, "golden output geometry does not match the latent token grid\n");
+    return 2;
+  }
   printf("golden: Lt=%d Lp=%d Th=%d Tw=%d H=%d W=%d\n", Lt, Lp, Th, Tw, H, W);
 
   // ---- create pipeline ----
   auto h = librediffusion_flux2_create(argv[2], argv[3], argv[4], nullptr, 0);
   if(!h) { fprintf(stderr, "create failed\n"); return 2; }
+  const int D = librediffusion_flux2_text_width(h);
+  if(ehs_gold.size() != size_t(Lt) * D)
+  {
+    fprintf(stderr, "golden embedding shape does not match the model\n");
+    return 2;
+  }
 
   // ===== SEAM 1: Qwen encode_text =====
   int64_t *d_ids, *d_mask; cudaMalloc(&d_ids, Lt * 8); cudaMalloc(&d_mask, Lt * 8);
   cudaMemcpy(d_ids, input_ids.data(), Lt * 8, cudaMemcpyHostToDevice);
   cudaMemcpy(d_mask, attn_mask.data(), Lt * 8, cudaMemcpyHostToDevice);
-  uint16_t* d_ehs; cudaMalloc(&d_ehs, (long)Lt * 7680 * 2);
+  uint16_t* d_ehs; cudaMalloc(&d_ehs, (long)Lt * D * 2);
   librediffusion_flux2_encode_text(h, d_ids, d_mask, d_ehs, Lt);
-  std::vector<uint16_t> ehs_bf(Lt * 7680);
-  cudaMemcpy(ehs_bf.data(), d_ehs, (long)Lt * 7680 * 2, cudaMemcpyDeviceToHost);
-  std::vector<float> ehs_cpp(Lt * 7680);
+  std::vector<uint16_t> ehs_bf((long)Lt * D);
+  cudaMemcpy(ehs_bf.data(), d_ehs, ehs_bf.size() * 2, cudaMemcpyDeviceToHost);
+  std::vector<float> ehs_cpp(ehs_bf.size());
   for(size_t i = 0; i < ehs_cpp.size(); i++) ehs_cpp[i] = bf162f(ehs_bf[i]);
   double ehs_cos = cosine(ehs_cpp.data(), ehs_gold.data.data(), ehs_cpp.size());
   printf("[SEAM encode_text] encoder_hidden_states cosine = %.5f  GATE>=0.99: %s\n",

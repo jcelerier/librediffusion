@@ -141,6 +141,16 @@ int main(int argc, char** argv)
   librediffusion_flux2_stream_set_steps(s, steps);
   fprintf(stderr, "[klein] steps=%d\n", steps);
   if(librediffusion_flux2_stream_set_prompt(s, PROMPT) < 0) { fprintf(stderr, "set_prompt failed\n"); return 4; }
+  if(const char* scale = std::getenv("LRD_KLEIN_GUIDANCE"))
+  {
+    if(librediffusion_flux2_stream_set_guidance(s, (float)atof(scale), std::getenv("LRD_KLEIN_NEGATIVE"))
+       != LIBREDIFFUSION_SUCCESS)
+    {
+      fprintf(stderr, "set_guidance failed\n");
+      return 4;
+    }
+    fprintf(stderr, "[klein] guidance=%s\n", scale);
+  }
 
   // img2img strength (<1.0 = start from a noised real reference instead of pure noise)
   if(const char* st = std::getenv("LRD_KLEIN_STRENGTH")) {
@@ -185,8 +195,12 @@ int main(int argc, char** argv)
   const int warmup = std::getenv("LRD_KLEIN_WARMUP") ? std::max(1, atoi(std::getenv("LRD_KLEIN_WARMUP"))) : 1;
   for(int w = 0; w < warmup; w++) {
     fill_ref(0);
-    librediffusion_flux2_stream_set_reference(s, ref.data());
-    librediffusion_flux2_stream_frame_cached(s, real_cur.data());
+    if(librediffusion_flux2_stream_set_reference(s, ref.data()) != LIBREDIFFUSION_SUCCESS ||
+       librediffusion_flux2_stream_frame_cached(s, real_cur.data()) != LIBREDIFFUSION_SUCCESS)
+    {
+      fprintf(stderr, "warmup frame failed\n");
+      return 4;
+    }
   }
 
   int diffusions = 0, emitted = 0;

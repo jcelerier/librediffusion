@@ -29,7 +29,6 @@ from pathlib import Path
 import numpy as np
 import torch
 
-STEPS = 2
 # Seed/prompt of the reference run the fp8 recipe was tuned against. The prompt only has to put the
 # activations in a representative range; override for a model fine-tuned on a very different domain.
 SEED = 52
@@ -67,12 +66,13 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
 
     print(f"[calib] model={model_dir}")
-    print(f"[calib] {width}x{height} Lt={text_len} steps={STEPS} -> {out}")
+    print(f"[calib] {width}x{height} Lt={text_len} -> {out}")
 
     pipe = Flux2KleinPipeline.from_pretrained(model_dir, torch_dtype=torch.bfloat16)
-    # The transformer and the Qwen3 encoder are ~7.5 GB each in bf16; holding both resident plus the
-    # calibration activations does not fit a 24 GB card next to anything else. This is a two-step run
-    # whose wall time is irrelevant, so offload rather than risk an OOM that depends on the GPU.
+    distilled = pipe.config.is_distilled
+    steps = 2 if distilled else 20
+    guidance = 1.0 if distilled else 5.0
+    # In particular, don't require the 9B DiT and 8B Qwen to fit on the GPU together for export.
     pipe.enable_model_cpu_offload()
 
     # VAE normalisation: a per-channel batch norm over the 128-dim patchified latent, read straight off
@@ -89,11 +89,7 @@ def main() -> int:
     print(f"[calib] bn_mean[:3]={bn_mean[:3]} bn_std[:3]={bn_std[:3]}")
 
     tok_src = Path(model_dir) / "tokenizer" / "tokenizer.json"
-    if tok_src.exists():
-        shutil.copy2(tok_src, out / "tokenizer.json")
-        print(f"[calib] tokenizer.json from {tok_src}")
-    else:
-        print(f"[calib] WARNING no tokenizer.json at {tok_src} (bundle falls back to the vendored copy)")
+    shutil.copy2(tok_src, out / "tokenizer.json")
 
     # Two hooks, both on the modules the ONNX export traces, so what we record is by construction the
     # engines' own I/O contract: the text encoder's (input_ids, attention_mask) and the transformer's
@@ -106,12 +102,24 @@ def main() -> int:
         ids = kwargs.get("input_ids", args[0] if args else None)
         mask = kwargs.get("attention_mask")
         if ids is not None:
-            cap.setdefault("input_ids", ids.detach().to(torch.int32).cpu().numpy())
-        if mask is not None:
-            cap.setdefault("attention_mask", mask.detach().to(torch.int32).cpu().numpy())
+            prefix = "" if "input_ids" not in cap else "neg_"
+            cap[prefix + "input_ids"] = ids.detach().to(torch.int32).cpu().numpy()
+            cap[prefix + "attention_mask"] = mask.detach().to(torch.int32).cpu().numpy()
         return real_te(*args, **kwargs)
 
+    calls = 0
+
     def fwd_hook(*args, **kwargs):
+        nonlocal calls
+        step, branch = (calls, 0) if distilled else divmod(calls, 2)
+        calls += 1
+        # Keep two representative conditional steps, not every activation of a 20-step CFG run.
+        if branch:
+            if step == 0:
+                cap["neg_ehs"] = kwargs["encoder_hidden_states"].detach().float().cpu().numpy()
+            return real_fwd(*args, **kwargs)
+        if step not in (0, steps - 1):
+            return real_fwd(*args, **kwargs)
         hs = kwargs.get("hidden_states", args[0] if args else None)
         for key in ("encoder_hidden_states", "img_ids", "txt_ids", "timestep"):
             if kwargs.get(key) is None:
@@ -119,9 +127,9 @@ def main() -> int:
                     f"transformer forward did not receive '{key}' by keyword -- diffusers changed its "
                     "Flux2 call convention; the calibration capture must be updated with it."
                 )
-        cap.setdefault("ehs", kwargs["encoder_hidden_states"].detach().to(torch.float32).cpu().numpy())
-        cap.setdefault("img_ids", kwargs["img_ids"].detach().to(torch.float32).cpu().numpy())
-        cap.setdefault("txt_ids", kwargs["txt_ids"].detach().to(torch.float32).cpu().numpy())
+        if step == 0:
+            for dest, key in (("ehs", "encoder_hidden_states"), ("img_ids", "img_ids"), ("txt_ids", "txt_ids")):
+                cap[dest] = kwargs[key].detach().float().cpu().numpy()
         cap["in_hidden"].append(hs.detach().to(torch.float32).cpu().numpy())
         cap["timesteps"].append(float(kwargs["timestep"].flatten()[0].item()))
         out = real_fwd(*args, **kwargs)
@@ -131,7 +139,7 @@ def main() -> int:
 
     def step_cb(p_, step, t, cbk):
         lat = cbk.get("latents")
-        if lat is not None:
+        if lat is not None and step in (0, steps - 1):
             cap["latents"].append(lat.detach().to(torch.float32).cpu().numpy())
         return cbk
 
@@ -155,8 +163,8 @@ def main() -> int:
         image = pipe(
             image=None,
             prompt=PROMPT,
-            num_inference_steps=STEPS,
-            guidance_scale=1.0,
+            num_inference_steps=steps,
+            guidance_scale=guidance,
             height=height,
             width=width,
             generator=gen,
@@ -171,15 +179,19 @@ def main() -> int:
         pipe.text_encoder.forward = real_te
         pipe.vae.decode = real_dec
 
-    if len(cap["in_hidden"]) != STEPS:
-        raise RuntimeError(f"expected {STEPS} transformer calls, captured {len(cap['in_hidden'])}")
+    if calls != steps * (1 if distilled else 2) or len(cap["in_hidden"]) != 2:
+        raise RuntimeError(f"unexpected Klein forward count ({calls} calls / {steps} steps)")
+
+    files = ["bn_mean.bin", "bn_std.bin", "tokenizer.json", "calib_reference.png"]
 
     def save(name, arr):
         arr = np.ascontiguousarray(np.asarray(arr, dtype=np.float32))
         np.save(out / f"{name}.npy", arr)
+        files.append(f"{name}.npy")
         print(f"[calib] {name}.npy {list(arr.shape)}")
 
-    save("005_textencode__encoder_hidden_states_7680", cap["ehs"])
+    context_dim = pipe.transformer.config.joint_attention_dim
+    save(f"005_textencode__encoder_hidden_states_{context_dim}", cap["ehs"])
     save("030_ids__txt_ids", cap["txt_ids"])
     save("031_ids__img_ids", cap["img_ids"])
     save("032_ids__timesteps_per_step", np.asarray(cap["timesteps"], dtype=np.float32))
@@ -189,9 +201,11 @@ def main() -> int:
     # Expected outputs, for check_klein_bundle.py to compare the engines against. int32 on disk because
     # npy keeps the dtype and the engines take int64/int32 depending on the trace; the checker casts.
     for key, name in (("input_ids", "000_textencode__input_ids"),
-                      ("attention_mask", "001_textencode__attention_mask")):
+                      ("attention_mask", "001_textencode__attention_mask"),
+                      ("neg_input_ids", "neg_input_ids"), ("neg_attention_mask", "neg_attention_mask")):
         if key in cap:
             np.save(out / f"{name}.npy", np.ascontiguousarray(cap[key]))
+            files.append(f"{name}.npy")
             print(f"[calib] {name}.npy {list(cap[key].shape)} {cap[key].dtype}")
     for i, v in enumerate(cap["velocity"]):
         save(f"10{i}_transformer__velocity_step{i}", v)
@@ -217,15 +231,52 @@ def main() -> int:
         torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
     enc_in = (torch.from_numpy(np.asarray(image).astype(np.float32) / 255.0 * 2.0 - 1.0)
               .permute(2, 0, 1)[None])
+    # A native-size control (green mask + an ERP patch), not Diffusers' default 1 MP resize.
+    # Exercise the VAE encoder on exactly the image used for the full reference-token oracle.
+    control = torch.full_like(enc_in, -1)
+    control[:, 1] = 1
+    region = (..., slice(height // 4, 3 * height // 4), slice(width // 4, 3 * width // 4))
+    control[region] = enc_in[region]
+
+    save("210_vae__encoder_in_image", control)
+    encode = pipe.vae.encode
+
+    def capture_encode(*args, **kwargs):
+        posterior = encode(*args, **kwargs)
+        save("211_vae__encoder_out_latent", posterior.latent_dist.mode().float().cpu().numpy())
+        return posterior
+
     with torch.no_grad():
-        enc_out = pipe.vae.encode(enc_in.to(vae_dev, pipe.vae.dtype)).latent_dist.mode()
-    save("210_vae__encoder_in_image", enc_in)
-    save("211_vae__encoder_out_latent", enc_out.detach().to(torch.float32).cpu().numpy())
+        pipe.vae.encode = capture_encode
+        try:
+            ref_lat, ref_ids = pipe.prepare_image_latents([control], 1, gen, vae_dev, pipe.vae.dtype)
+        finally:
+            pipe.vae.encode = encode
+
+        def device_tensor(arr, dtype):
+            return torch.from_numpy(arr).to(vae_dev, dtype)
+        full = torch.cat((device_tensor(cap["in_hidden"][0], pipe.transformer.dtype), ref_lat), dim=1)
+        ids = torch.cat((device_tensor(cap["img_ids"], ref_ids.dtype), ref_ids), dim=1)
+        save("ref_hidden", full.float().cpu().numpy())
+        save("ref_img_ids", ids.float().cpu().numpy())
+        for branch in (["ehs"] if distilled else ["ehs", "neg_ehs"]):
+            if branch == "neg_ehs":
+                save(branch, cap[branch])
+            velocity = pipe.transformer(
+                hidden_states=full, encoder_hidden_states=device_tensor(cap[branch], pipe.transformer.dtype),
+                timestep=torch.tensor(cap["timesteps"][:1], device=vae_dev, dtype=pipe.transformer.dtype),
+                img_ids=ids, txt_ids=device_tensor(cap["txt_ids"], ids.dtype),
+                guidance=None, return_dict=False)[0]
+            save("ref_velocity_" + branch, velocity.float().cpu().numpy())
 
     lp = (height // 16) * (width // 16)
     (out / "calib.json").write_text(json.dumps({
         "model_dir": str(model_dir), "width": width, "height": height,
-        "Lp": lp, "Lt": text_len, "steps": STEPS, "seed": SEED, "prompt": PROMPT,
+        "capture_version": 2, "files": {f: (out / f).stat().st_size for f in files},
+        "base_key": os.environ.get("KLEIN_BASE_KEY"),
+        "prompt_override": os.environ.get("KLEIN_CALIB_PROMPT"), "joint_attention_dim": context_dim,
+        "is_distilled": distilled, "guidance_scale": guidance,
+        "Lp": lp, "Lt": text_len, "steps": steps, "seed": SEED, "prompt": PROMPT,
         "hidden_states_layers": list(HIDDEN_LAYERS), "vae_batch_norm_eps": bn_eps,
         "image_mean": float(ref.mean()), "image_std": float(ref.std()),
     }, indent=2))

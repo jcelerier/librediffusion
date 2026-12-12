@@ -17,6 +17,7 @@
 
 #include <boost/unordered/concurrent_flat_map.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -371,7 +372,9 @@ public:
    * Create an execution context from this cached engine.
    * Each wrapper should call this to get its own context.
    */
-  nvinfer1::IExecutionContext* createExecutionContext() const;
+  nvinfer1::IExecutionContext* createExecutionContext(
+      nvinfer1::ExecutionContextAllocationStrategy strategy
+      = nvinfer1::ExecutionContextAllocationStrategy::kSTATIC) const;
 
   nvinfer1::ICudaEngine* getEngine() const
   {
@@ -655,7 +658,8 @@ private:
 
 // The context's activation memory is allocated here and can be far larger than the plan file the
 // load-time check accounted for: make room among the unused engines of this device until it fits.
-inline nvinfer1::IExecutionContext* CachedTensorRTEngine::createExecutionContext() const
+inline nvinfer1::IExecutionContext* CachedTensorRTEngine::createExecutionContext(
+    nvinfer1::ExecutionContextAllocationStrategy strategy) const
 {
   touch();
   if(!engine_)
@@ -664,7 +668,7 @@ inline nvinfer1::IExecutionContext* CachedTensorRTEngine::createExecutionContext
   cudaGetDevice(&device);
   for(;;)
   {
-    if(auto* ctx = engine_->createExecutionContext())
+    if(auto* ctx = engine_->createExecutionContext(strategy))
       return ctx;
     size_t free = 0, total = 0;
     cudaMemGetInfo(&free, &total);
@@ -705,10 +709,6 @@ loadEngineFromFile(const std::string& engine_path, nvinfer1::ILogger& logger)
     while(f < sz && GlobalEngineCache::instance().engines().evict_one(device))
       cudaMemGetInfo(&f, &t);
 
-    cudaMemGetInfo(&f, &t);
-    if(f < sz)
-      throw device_out_of_memory(
-          engine_path + " needs " + std::to_string(sz) + " bytes, " + std::to_string(f) + " free");
   }
 
   // Create runtime
@@ -723,9 +723,20 @@ loadEngineFromFile(const std::string& engine_path, nvinfer1::ILogger& logger)
   runtime->setEngineHostCodeAllowed(true);
 
   // Deserialize engine using streaming API
+  // A weight-streaming plan larger than free memory still deserializes: its weights stay on the host
+  // until plan_weight_streaming() gives it a budget.
   nvinfer1::ICudaEngine* engine = runtime->deserializeCudaEngine(stream_reader);
   if(!engine)
   {
+    size_t f = 0, t = 0;
+    cudaMemGetInfo(&f, &t);
+    if(f < stream_reader.fileSize())
+    {
+      delete runtime;
+      throw device_out_of_memory(
+          engine_path + " needs " + std::to_string(stream_reader.fileSize()) + " bytes, "
+          + std::to_string(f) + " free");
+    }
     fprintf(
         stderr, " !! Failed to deserialize engine from stream: %s\n",
         engine_path.c_str());
@@ -753,6 +764,61 @@ getCachedEngine(const std::string& engine_path)
   return GlobalEngineCache::instance().engines().get_or_load(key, [&engine_path]() {
     return loadEngineFromFile(engine_path, GlobalEngineCache::instance().logger());
   });
+}
+
+/**
+ * Give the engines built with kWEIGHT_STREAMING the device memory left once every listed engine and
+ * its execution context are resident, in list order: the first streaming engine keeps as many weights
+ * on the device as fit, later ones stream the rest from host memory on each run.
+ * shared_activations: the contexts will share one activation buffer, so reserve the largest instead
+ * of their sum. Must run before the engines' first execution context. Returns the loaded engines:
+ * hold them until the wrappers have created their contexts.
+ */
+inline std::vector<std::shared_ptr<CachedTensorRTEngine>>
+plan_weight_streaming(const std::vector<std::string>& paths_by_priority, bool shared_activations)
+{
+  std::vector<std::shared_ptr<CachedTensorRTEngine>> engines;
+  for(const auto& p : paths_by_priority)
+    if(!p.empty())
+      if(auto e = getCachedEngine(p))
+        engines.push_back(std::move(e));
+
+  // getDeviceMemorySizeV2 includes the streaming scratch, largest at budget 0.
+  int64_t activations = 0;
+  bool streaming = false;
+  for(const auto& e : engines)
+  {
+    auto* eng = e->getEngine();
+    if(eng->getStreamableWeightsSize() > 0)
+    {
+      streaming = true;
+      eng->setWeightStreamingBudgetV2(0);
+    }
+    const int64_t a = eng->getDeviceMemorySizeV2();
+    activations = shared_activations ? std::max(activations, a) : activations + a;
+  }
+  const int64_t reserve = activations + (int64_t(1) << 30); // + pipeline buffers and runtime
+  if(!streaming)
+    return engines;
+
+  size_t free = 0, total = 0;
+  cudaMemGetInfo(&free, &total);
+  int64_t left = std::max<int64_t>(0, int64_t(free) - reserve);
+  for(const auto& e : engines)
+  {
+    auto* eng = e->getEngine();
+    const int64_t size = eng->getStreamableWeightsSize();
+    if(size <= 0)
+      continue;
+    const int64_t budget = std::min(size, left);
+    // Fails while another pipeline holds a context on this engine: its budget is already set.
+    if(eng->setWeightStreamingBudgetV2(budget))
+      left -= budget;
+    fprintf(
+        stderr, "librediffusion: weight streaming %lld of %lld MiB resident\n",
+        (long long)(eng->getWeightStreamingBudgetV2() >> 20), (long long)(size >> 20));
+  }
+  return engines;
 }
 
 } // namespace librediffusion

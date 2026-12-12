@@ -189,6 +189,7 @@ public:
   LIBREDIFFUSION_SYMBOL_DEF(librediffusion, flux2_stream_set_mask);
   LIBREDIFFUSION_SYMBOL_DEF(librediffusion, flux2_stream_set_bn);
   LIBREDIFFUSION_SYMBOL_DEF(librediffusion, flux2_stream_set_prompt);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, flux2_stream_set_guidance);
   LIBREDIFFUSION_SYMBOL_DEF(librediffusion, flux2_stream_frame);
   LIBREDIFFUSION_SYMBOL_DEF(librediffusion, flux2_stream_set_reference);
   LIBREDIFFUSION_SYMBOL_DEF(librediffusion, flux2_stream_frame_cached);
@@ -499,6 +500,9 @@ private:
     LIBREDIFFUSION_SYMBOL_INIT(librediffusion, flux2_stream_set_mask);
     LIBREDIFFUSION_SYMBOL_INIT(librediffusion, flux2_stream_set_bn);
     LIBREDIFFUSION_SYMBOL_INIT(librediffusion, flux2_stream_set_prompt);
+    // Optional: keep the distilled path available with pre-CFG runtimes.
+    flux2_stream_set_guidance = m_library.symbol<decltype(flux2_stream_set_guidance)>(
+        "librediffusion_flux2_stream_set_guidance");
     LIBREDIFFUSION_SYMBOL_INIT(librediffusion, flux2_stream_frame);
     LIBREDIFFUSION_SYMBOL_INIT(librediffusion, flux2_stream_set_reference);
     LIBREDIFFUSION_SYMBOL_INIT(librediffusion, flux2_stream_frame_cached);

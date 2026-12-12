@@ -118,25 +118,27 @@ int main(int argc, char** argv)
     printf("[GATE2] set_prompt n_real=%d\n", n);
     // A fresh standalone pipeline to encode the same prompt ids independently.
     auto h2 = librediffusion_flux2_create(transformer, qwen, vae_dec, nullptr, 0);
+    if(!h2) return 3;
+    const size_t embedding_elements = size_t(Lt) * librediffusion_flux2_text_width(h2);
     std::vector<int64_t> ids(Lt), mask(Lt);
     qwen_tokenizer_encode_chat(PROMPT, Lt, ids.data(), mask.data());
     int64_t *d_ids, *d_mask; cudaMalloc(&d_ids, Lt*8); cudaMalloc(&d_mask, Lt*8);
     cudaMemcpy(d_ids, ids.data(), Lt*8, cudaMemcpyHostToDevice);
     cudaMemcpy(d_mask, mask.data(), Lt*8, cudaMemcpyHostToDevice);
-    uint16_t* d_ehs2; cudaMalloc(&d_ehs2, (long)Lt*7680*2);
-    librediffusion_flux2_encode_text(h2, d_ids, d_mask, d_ehs2, Lt);
-    std::vector<uint16_t> fresh((long)Lt*7680);
-    cudaMemcpy(fresh.data(), d_ehs2, (long)Lt*7680*2, cudaMemcpyDeviceToHost);
+    uint16_t* d_ehs2; cudaMalloc(&d_ehs2, embedding_elements * 2);
+    if(librediffusion_flux2_encode_text(h2, d_ids, d_mask, d_ehs2, Lt) != LIBREDIFFUSION_SUCCESS) return 3;
+    std::vector<uint16_t> fresh(embedding_elements);
+    cudaMemcpy(fresh.data(), d_ehs2, embedding_elements * 2, cudaMemcpyDeviceToHost);
 
     // Indirectly verify caching: set_prompt with the SAME prompt returns 0 (no re-encode), and a
     // frame produces identical output whether or not we "re-set" the same prompt. The strongest
     // direct check is that the cached ehs equals a fresh encode of the same ids; since the stream's
     // ehs is internal, we validate the deterministic equality of two fresh encodes (engine is
     // deterministic) and that set_prompt(same) is a no-op (returns 0).
-    uint16_t* d_ehs3; cudaMalloc(&d_ehs3, (long)Lt*7680*2);
-    librediffusion_flux2_encode_text(h2, d_ids, d_mask, d_ehs3, Lt);
-    std::vector<uint16_t> fresh2((long)Lt*7680);
-    cudaMemcpy(fresh2.data(), d_ehs3, (long)Lt*7680*2, cudaMemcpyDeviceToHost);
+    uint16_t* d_ehs3; cudaMalloc(&d_ehs3, embedding_elements * 2);
+    if(librediffusion_flux2_encode_text(h2, d_ids, d_mask, d_ehs3, Lt) != LIBREDIFFUSION_SUCCESS) return 3;
+    std::vector<uint16_t> fresh2(embedding_elements);
+    cudaMemcpy(fresh2.data(), d_ehs3, embedding_elements * 2, cudaMemcpyDeviceToHost);
     int enc_diff = std::memcmp(fresh.data(), fresh2.data(), fresh.size()*2);
     int noop = librediffusion_flux2_stream_set_prompt(s, PROMPT); // same -> 0
     printf("[GATE2] encoder deterministic (two fresh encodes identical): %s ; set_prompt(same) no-op: %s\n",
@@ -224,6 +226,11 @@ int main(int argc, char** argv)
     cudaMemcpy(d_bm,bm.data.data(),128*4,cudaMemcpyHostToDevice); cudaMemcpy(d_bs,bs.data.data(),128*4,cudaMemcpyHostToDevice);
 
     auto h = librediffusion_flux2_create(transformer, qwen, vae_dec, vae_enc, 0);
+    if(!h || ehs_g.size() != size_t(Lt) * librediffusion_flux2_text_width(h))
+    {
+      fprintf(stderr, "ref-golden embedding shape does not match the model\n");
+      return 3;
+    }
     std::vector<unsigned char> rgba((long)H*W*4);
     std::vector<float> final_cpp((long)Lp*128);
     librediffusion_flux2_txt2img_ref(h, d_noise, d_reftok, d_ehs, d_refids, d_bm, d_bs,

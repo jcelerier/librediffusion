@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import mmap
 import sys
 from pathlib import Path
 
@@ -48,8 +49,9 @@ _TRT2TORCH = {getattr(trt.DataType, n): t for n, t in (
 class Engine:
     def __init__(self, path: Path, logger):
         self.path = path
-        rt = trt.Runtime(logger)
-        self.engine = rt.deserialize_cuda_engine(path.read_bytes())
+        self.runtime = trt.Runtime(logger)
+        with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as plan:
+            self.engine = self.runtime.deserialize_cuda_engine(plan)
         if self.engine is None:
             raise RuntimeError(f"could not deserialize {path}")
         self.ctx = self.engine.create_execution_context()
@@ -71,7 +73,8 @@ class Engine:
                 dt = _TRT2TORCH[self.engine.get_tensor_dtype(n)]
                 t = torch.from_numpy(np.ascontiguousarray(a)).to("cuda", dt).contiguous()
                 hold.append(t)
-                self.ctx.set_input_shape(n, tuple(t.shape))
+                if not self.ctx.set_input_shape(n, tuple(t.shape)):
+                    raise RuntimeError(f"{self.path.name}: rejected {n} shape {tuple(t.shape)}")
                 self.ctx.set_tensor_address(n, t.data_ptr())
             outs = {}
             for n in self.outputs:
@@ -90,6 +93,8 @@ class Engine:
 
 
 def cosine(a: np.ndarray, b: np.ndarray) -> float:
+    if a.shape != b.shape:
+        raise ValueError(f"shape mismatch: engine produced {a.shape}, expected {b.shape}")
     x, y = a.astype(np.float64).ravel(), b.astype(np.float64).ravel()
     d = np.linalg.norm(x) * np.linalg.norm(y)
     return float(np.dot(x, y) / d) if d else float("nan")
@@ -117,6 +122,10 @@ def main() -> int:
     out = Path(a.out) if a.out else bundle / "check"
     out.mkdir(parents=True, exist_ok=True)
     logger = trt.Logger(trt.Logger.ERROR)
+    manifest = json.loads((bundle / "bundle.json").read_text()) if (bundle / "bundle.json").exists() else {}
+    meta = json.loads((calib / "calib.json").read_text()) if (calib / "calib.json").exists() else {}
+    context_dim = manifest.get("joint_attention_dim", 7680)
+    base = not manifest.get("is_distilled", True)
 
     def ref(n):
         p = calib / f"{n}.npy"
@@ -145,13 +154,21 @@ def main() -> int:
 
     # --- qwen3 encoder -------------------------------------------------------------------------
     ids, mask, ehs = ref("000_textencode__input_ids"), ref("001_textencode__attention_mask"), \
-        ref("005_textencode__encoder_hidden_states_7680")
+        ref(f"005_textencode__encoder_hidden_states_{context_dim}")
     p = bundle / "qwen3_encoder_bf16.plan"
     if p.exists() and ids is not None and mask is not None and ehs is not None:
-        got = Engine(p, logger).run({"input_ids": ids, "attention_mask": mask})
-        v = next(iter(got.values()))
-        record("qwen3_encoder", "cos", cosine(v, ehs), COS_MIN["qwen"],
-               cosine(v, ehs) >= COS_MIN["qwen"])
+        qwen = Engine(p, logger)
+        c = cosine(qwen.run({"input_ids": ids, "attention_mask": mask})["encoder_hidden_states"], ehs)
+        record("qwen3_encoder", "cos", c, COS_MIN["qwen"], c >= COS_MIN["qwen"])
+        if base:
+            neg_ids, neg_mask, neg_ehs = ref("neg_input_ids"), ref("neg_attention_mask"), ref("neg_ehs")
+            if neg_ids is None or neg_mask is None or neg_ehs is None:
+                skip("qwen3_empty_prompt", "missing unconditional capture", fatal=True)
+            else:
+                neg = qwen.run({"input_ids": neg_ids, "attention_mask": neg_mask})
+                c = cosine(neg["encoder_hidden_states"], neg_ehs)
+                record("qwen3_empty_prompt", "cos", c, COS_MIN["qwen"], c >= COS_MIN["qwen"])
+        del qwen
     else:
         skip("qwen3_encoder", "engine or reference missing", fatal=True)
 
@@ -183,17 +200,38 @@ def main() -> int:
             skip(key, f"reference missing for step(s) {missing}", fatal=True)
             continue
         eng = Engine(p, logger)
-        worst = 1.0
+        scores = []
         for step in range(len(sigmas)):
             got = eng.run({"hidden_states": ref(f"11{step}_transformer__in_hidden_step{step}"),
                            "encoder_hidden_states": ehs,
                            "timestep": np.asarray([sigmas[step]], dtype=np.float32),
                            "img_ids": img_ids, "txt_ids": txt_ids})
-            worst = min(worst, cosine(next(iter(got.values())),
-                                      ref(f"10{step}_transformer__velocity_step{step}")))
+            scores.append(cosine(got["velocity"], ref(f"10{step}_transformer__velocity_step{step}")))
+        worst = float(np.min(scores))  # unlike min(1.0, nan), a NaN must fail
         transformers_checked += 1
         record(key, "min_cos_over_steps", worst, COS_MIN[key], worst >= COS_MIN[key],
                steps=len(sigmas))
+        if base or meta.get("capture_version") == 2:
+            full, full_ids = ref("ref_hidden"), ref("ref_img_ids")
+            resolution = manifest.get("resolution", meta)
+            lp = (resolution["height"] // 16) * (resolution["width"] // 16)
+            if full is None or full.shape != (1, 2 * lp, 128) or full_ids is None:
+                skip(key + "_reference", "missing full native-resolution reference capture", fatal=True)
+            else:
+                for branch in (["ehs", "neg_ehs"] if base else ["ehs"]):
+                    branch_ehs = ehs if branch == "ehs" else ref(branch)
+                    expected = ref("ref_velocity_" + branch)
+                    if branch_ehs is None or expected is None:
+                        skip(key + "_reference_" + branch, "missing branch capture", fatal=True)
+                        continue
+                    got = eng.run({"hidden_states": full, "img_ids": full_ids, "txt_ids": txt_ids,
+                                   "encoder_hidden_states": branch_ehs,
+                                   "timestep": sigmas[:1]})["velocity"]
+                    # Only the generated portion contributes to the sampler; reference velocities
+                    # must not hide a wrong generated half in an aggregate cosine.
+                    c = cosine(got[:, :lp], expected[:, :lp])
+                    record(key + "_reference_" + branch, "cos", c, COS_MIN[key], c >= COS_MIN[key])
+        del eng
     if transformers_checked == 0:
         skip("transformer", "the bundle carries no transformer that could be verified", fatal=True)
 
