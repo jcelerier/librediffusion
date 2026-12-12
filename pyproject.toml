@@ -52,6 +52,8 @@ dependencies = [
     "opencv-python-headless>=4.13.0.92",
     "controlnet-aux>=0.0.10",
     "fire>=0.7.1",
+    # einops: the vendored TA-TiTok decoder (jeveration export)
+    "einops>=0.8",
 ]
 
 [[tool.uv.index]]

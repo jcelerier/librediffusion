@@ -204,6 +204,26 @@ instead. The weights are under the FLUX Kommunity License.
   512x512 or larger give the best results.
 - Bundles always ship RIFE. Expect ~24 GB with `both`.
 
+### Jeveration (text-to-image)
+
+Jeveration decides all 128 codes of an image in one pass of a Qwen3.5-4B backbone, from a random
+state drawn per frame, and decodes them with a 512-px TA-TiTok decoder that reads the prompt's CLIP
+text guidance. A bundle (`"model_type": "jeveration"`) holds `decide.engine`, `clip_text.engine`,
+`decoder.engine`, `random_state.safetensors` and the Qwen3.5 `tokenizer.json`; the engines are static
+batch-1 TensorRT engines. Driven by the
+`librediffusion_jeveration_*` C API: 512x512 at ~33 fps on a 4090 (~10 GB), the seed fixed (same
+image every frame) or advancing per frame.
+
+```bash
+train-lora.py --type jeveration --output engines/jeveration
+```
+
+`--model` defaults to the `linlinlinlinsdada/Jeveration` weights (pinned revision) and also takes a
+local folder holding `jeveration.pt` and `decoder512.pt`; Qwen3.5-4B, the TA-TiTok VQ-128 tokenizer
+and the CLIP ViT-L/14-336 text tower are fetched from the Hub at the revisions Jeveration pins. The
+Jeveration inference package is vendored under `src/streamdiffusion/jeveration/upstream` (Apache-2.0);
+`--jeveration-ref` exports from a checkout of github.com/Carol-lyh/Jeveration instead.
+
 ### Frame interpolation (RIFE)
 
 The node's `Interpolation exp` control runs RIFE between consecutive diffused frames (2^exp displayed
