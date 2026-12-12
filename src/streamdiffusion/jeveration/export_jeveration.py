@@ -10,9 +10,11 @@
                    position_ids[3,526] int32, state[1,128,64] fp32, t[1] fp32 -> logits[1,128,8192] fp32
   source_decoder : codes[1,128] int32, text_guidance[1,77,768] fp32, source[1,3,512,512] fp32, task[1] int32
                    -> image[1,3,512,512] fp32
+  decide_fp8 / decide_i2i_fp8 : the same graphs with FP8 backbone Linears (jev_fp8.py), same I/O
   aux       : random_state.safetensors (mask_emb [64], codebook_std [8192,64] fp32) + the Qwen3.5 tokenizer.json
 
-Env: JEV_WEIGHTS_DIR, JEV_ONNX_DIR (<name>/model.onnx), JEV_ENGINE_DIR (aux files), JEVERATION_REF.
+Env: JEV_WEIGHTS_DIR, JEV_ONNX_DIR (<name>/model.onnx), JEV_ENGINE_DIR (aux files), JEVERATION_REF,
+JEV_FP8_CALIB_IMAGES (a directory of image-to-image calibration images; default: renders of the reference).
 """
 import argparse
 import os
@@ -83,6 +85,42 @@ def export_decide_i2i():
     assert torch.isfinite(logits).all(), "decide_i2i: non-finite logits"
     export("decide_i2i", net, args, ["input_ids", "attention_mask", "image_pos", "vis", "position_ids", "state", "t"],
            ["logits"])
+
+
+@torch.no_grad()
+def export_decide_fp8(i2i):
+    import jev_fp8
+    jev = jc.load_jeveration(keep_visual=i2i)
+    torch.cuda.empty_cache()
+    tables = jev_fp8.random_state_tables(jev)
+    if i2i:
+        d = os.environ.get("JEV_FP8_CALIB_IMAGES")
+        if d:
+            files = sorted(str(p) for p in Path(d).iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"))
+            images = jev_fp8.source_images(files)
+        else:
+            jc.patch_lm_layers()
+            images = jev_fp8.render_sources(jev, tables)
+        calib = jev_fp8.i2i_calib(jev.visual, tables, images)
+        jev.visual = None
+        torch.cuda.empty_cache()
+    jc.patch_lm_layers()
+    jc.patch_sdpa()
+    print("folded", jc.fold_lora(jev.lm))
+    if i2i:
+        net = jc.DecideI2INet(jev).eval()
+    else:
+        net = jc.DecideNet(jev).eval()
+        calib = jev_fp8.t2i_calib(tables)
+    jev_fp8.quantize(net, calib, "decide_i2i" if i2i else "decide")
+    args = calib[0]
+    logits = net(*args)
+    assert torch.isfinite(logits).all(), "decide fp8: non-finite logits"
+    if i2i:
+        export("decide_i2i_fp8", net, args, ["input_ids", "attention_mask", "image_pos", "vis", "position_ids", "state",
+                                             "t"], ["logits"])
+    else:
+        export("decide_fp8", net, args, ["input_ids", "attention_mask", "state", "t"], ["logits"])
 
 
 @torch.no_grad()
@@ -157,7 +195,7 @@ def export_aux():
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--which", default="all", choices=["all", "decide", "codec", "clip_text", "decoder", "aux", "vision", "decide_i2i",
-                                                     "source_decoder", "i2i"])
+                                                     "source_decoder", "i2i", "decide_fp8", "decide_i2i_fp8"])
     a = ap.parse_args()
     torch.set_grad_enabled(False)
     if a.which in ("all", "aux"):
@@ -172,3 +210,7 @@ if __name__ == "__main__":
         export_source_decoder()
     if a.which in ("all", "i2i", "decide_i2i"):
         export_decide_i2i()
+    if a.which == "decide_fp8":
+        export_decide_fp8(False)
+    if a.which == "decide_i2i_fp8":
+        export_decide_fp8(True)

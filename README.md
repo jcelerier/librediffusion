@@ -227,6 +227,15 @@ first use (~10 GB more; on out-of-memory the text-to-image decide engine is rele
 when text-to-image is selected again); without them the bundle stays text-to-image only.
 `--jeveration-t2i-only` skips them.
 
+`--fp8` also builds `decide_fp8.engine` (+ `decide_i2i_fp8.engine`): the backbone's MLP Linears of
+layers 3..31 in FP8 (weights and activations, modelopt), everything else as in the bf16 engines. They
+are opt-in at runtime with `librediffusion_jeveration_set_fp8` (`has_fp8` tells whether the bundle has
+them); bf16 stays the default. On a 4090: text-to-image 32.8 -> 36.1 fps, image-to-image 16.9 -> 19.1 fps,
+~2 GB less per decide engine. Text-to-image samples stay within the bf16 tolerance; the style tasks (anime /
+ghibli / watercolor) move further from the reference (per-position KL ~0.1-0.16 nats vs 0.02-0.03 for
+bf16) with no visible quality loss in our tests. The image-to-image calibration uses renders of the
+bf16 model, or the photos in `--jeveration-calib-images DIR`.
+
 `--model` defaults to the `linlinlinlinsdada/Jeveration` weights (pinned revision) and also takes a
 local folder holding `jeveration.pt`, `decoder512.pt` and `source_decoder512.pt`; Qwen3.5-4B, the
 TA-TiTok VQ-128 tokenizer and the CLIP ViT-L/14-336 text tower are fetched from the Hub at the

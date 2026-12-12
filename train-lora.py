@@ -282,6 +282,9 @@ def parse_args():
     p.add_argument("--jeveration-ref", default=os.environ.get("JEVERATION_REF", ""),
                    help="jeveration only: a github.com/Carol-lyh/Jeveration checkout to export from "
                         "instead of the vendored copy")
+    p.add_argument("--jeveration-calib-images", default="",
+                   help="jeveration --fp8 only: a directory of photos to calibrate the image-to-image FP8 "
+                        "decide engine on (default: renders of the bf16 model)")
     p.add_argument("--jeveration-t2i-only", action="store_true",
                    help="jeveration only: skip the image-to-image engines (vision / decide_i2i / "
                         "source_decoder, ~10 GB)")
@@ -366,7 +369,8 @@ def parse_args():
     # slice that profiling found DRAM-bound on SDXL. Needs nvidia-modelopt. Engine I/O is unchanged
     # (the C++ node loads it like any unet.engine). SDXL is the intended target; works for SD too.
     p.add_argument("--fp8", action="store_true",
-                   help="FP8-quantize the UNet compute (modelopt e4m3, diffusion recipe). SDXL/SD only.")
+                   help="FP8-quantize the UNet compute (modelopt e4m3, diffusion recipe). SDXL/SD; "
+                        "jeveration: also build decide_fp8.engine (+ decide_i2i_fp8.engine), opt-in at runtime.")
     # RIFE is model-agnostic (it interpolates decoded RGB frames), so any bundle can carry the engine
     # the node's "Interpolation exp" control needs. Always on for klein, opt-in elsewhere.
     p.add_argument("--rife", action="store_true",
@@ -775,6 +779,8 @@ def export_jeveration(args):
             raise SystemExit(f"[jeveration] {f} not found in {weights}")
     env = dict(os.environ, JEV_WEIGHTS_DIR=weights, JEV_ONNX_DIR=onnx_dir, JEV_ENGINE_DIR=eng_dir,
                JEV_OPT_LEVEL=str(args.builder_optimization_level), KLEIN_HW_COMPAT=args.hw_compat)
+    if args.jeveration_calib_images:
+        env["JEV_FP8_CALIB_IMAGES"] = os.path.abspath(args.jeveration_calib_images)
     if args.jeveration_ref:
         env["JEVERATION_REF"] = os.path.abspath(args.jeveration_ref)
     else:
@@ -798,6 +804,17 @@ def export_jeveration(args):
             run("export_jeveration.py", "--which", w)
         run("build_jeveration_engines.py", "--which", "i2i")
         files += ["vision.engine", "decide_i2i.engine", "source_decoder.engine"]
+    if args.fp8:
+        # one graph per process; the bf16 ONNX is no longer needed
+        shutil.rmtree(onnx_dir, ignore_errors=True)
+        run("export_jeveration.py", "--which", "decide_fp8")
+        run("build_jeveration_engines.py", "--which", "decide_fp8")
+        files.append("decide_fp8.engine")
+        if i2i:
+            shutil.rmtree(os.path.join(onnx_dir, "decide_fp8"), ignore_errors=True)
+            run("export_jeveration.py", "--which", "decide_i2i_fp8")
+            run("build_jeveration_engines.py", "--which", "decide_i2i_fp8")
+            files.append("decide_i2i_fp8.engine")
     for f in files:
         shutil.move(os.path.join(eng_dir, f), os.path.join(out, f))
     shutil.rmtree(onnx_dir, ignore_errors=True)
@@ -819,11 +836,13 @@ def export_jeveration(args):
         "prompt_tokens": cfg.MAX_PROMPT_TOKENS,
         "codes": cfg.NUM_CODES,
         "codebook_size": cfg.CODEBOOK_SIZE,
-        "precision": "bf16",
+        "precision": "bf16+fp8" if args.fp8 else "bf16",
         "builder_optimization_level": args.builder_optimization_level,
         "hw_compat": args.hw_compat,
         "features": {"controlnet": False, "ipadapter": False, "v2v": False, "rife": False,
-                     "image_to_image": i2i},
+                     "image_to_image": i2i, "fp8": bool(args.fp8)},
+        **({"fp8": {"engines": ["decide_fp8.engine"] + (["decide_i2i_fp8.engine"] if i2i else []),
+                    "default": False}} if args.fp8 else {}),
         **({"image_to_image": {"tasks": ["anime", "ghibli", "watercolor", "colorize", "hed", "depth"],
                                "prefix_tokens": 4 + 256 + 1 + cfg.MAX_PROMPT_TOKENS + 9}} if i2i else {}),
     })

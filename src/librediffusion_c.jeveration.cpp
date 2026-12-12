@@ -317,6 +317,39 @@ librediffusion_jeveration_set_task(librediffusion_jeveration_handle h, int task,
   });
 }
 
+librediffusion_error_t librediffusion_jeveration_set_fp8(librediffusion_jeveration_handle h, int enabled)
+{
+  if(!h)
+    return LIBREDIFFUSION_ERROR_NOT_INITIALIZED;
+  const bool on = enabled != 0;
+  if(on == h->pipe->fp8())
+    return LIBREDIFFUSION_SUCCESS;
+  if(on && !h->pipe->has_fp8_files())
+  {
+    h->error = "set_fp8: this bundle has no FP8 decide engines (decide_fp8.engine, decide_i2i_fp8.engine); "
+               "rebuild it with train-lora.py --type jeveration --fp8";
+    fprintf(stderr, "jeveration %s\n", h->error.c_str());
+    return LIBREDIFFUSION_ERROR_FILE_NOT_FOUND;
+  }
+  return run(h, "set_fp8", [&] {
+    h->pipe->set_fp8(on);
+    if(h->task == kJevTextToImage)
+      h->pipe->load_t2i();
+    else
+      h->pipe->load_i2i();
+  });
+}
+
+int librediffusion_jeveration_get_fp8(librediffusion_jeveration_handle h)
+{
+  return h && h->pipe->fp8() ? 1 : 0;
+}
+
+int librediffusion_jeveration_has_fp8(librediffusion_jeveration_handle h)
+{
+  return h && h->pipe->has_fp8_files() ? 1 : 0;
+}
+
 int librediffusion_jeveration_get_task(librediffusion_jeveration_handle h)
 {
   return h ? h->task : -1;

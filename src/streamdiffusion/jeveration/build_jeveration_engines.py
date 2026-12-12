@@ -23,6 +23,7 @@ from build_klein_engines import _apply_hw_compat  # noqa: E402
 LOG = trt.Logger(trt.Logger.WARNING)
 TARGETS = {"decide": 10, "clip_text": 4, "decoder": 6}     # workspace GB
 I2I_TARGETS = {"vision": 4, "source_decoder": 6, "decide_i2i": 10}
+FP8_TARGETS = {"decide_fp8": 10, "decide_i2i_fp8": 10}
 
 
 def build(name, workspace_gb):
@@ -51,11 +52,11 @@ def build(name, workspace_gb):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--which", default="all", choices=["all", "t2i", "i2i", *TARGETS, *I2I_TARGETS])
+    ap.add_argument("--which", default="all", choices=["all", "t2i", "i2i", "fp8", *TARGETS, *I2I_TARGETS, *FP8_TARGETS])
     a = ap.parse_args()
     ENG.mkdir(parents=True, exist_ok=True)
-    for name, ws in {**TARGETS, **I2I_TARGETS}.items():
-        group = "t2i" if name in TARGETS else "i2i"
-        if a.which in ("all", group, name):
+    for name, ws in {**TARGETS, **I2I_TARGETS, **FP8_TARGETS}.items():
+        group = "t2i" if name in TARGETS else "i2i" if name in I2I_TARGETS else "fp8"
+        if a.which in (group, name) or (a.which == "all" and group != "fp8"):
             print(f"building {name} (opt level {OPT_LEVEL})")
             build(name, ws)

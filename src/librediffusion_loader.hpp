@@ -225,6 +225,9 @@ public:
   LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_has_image_to_image);
   LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_set_source);
   LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_set_source_dev);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_set_fp8);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_get_fp8);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_has_fp8);
 
   /*=========================================================================*/
   /* RIFE frame interpolation (optional, model-agnostic)                     */
@@ -556,6 +559,9 @@ private:
     jeveration_has_image_to_image = m_library.symbol<decltype(jeveration_has_image_to_image)>("librediffusion_jeveration_has_image_to_image");
     jeveration_set_source = m_library.symbol<decltype(jeveration_set_source)>("librediffusion_jeveration_set_source");
     jeveration_set_source_dev = m_library.symbol<decltype(jeveration_set_source_dev)>("librediffusion_jeveration_set_source_dev");
+    jeveration_set_fp8 = m_library.symbol<decltype(jeveration_set_fp8)>("librediffusion_jeveration_set_fp8");
+    jeveration_get_fp8 = m_library.symbol<decltype(jeveration_get_fp8)>("librediffusion_jeveration_get_fp8");
+    jeveration_has_fp8 = m_library.symbol<decltype(jeveration_has_fp8)>("librediffusion_jeveration_has_fp8");
 
     /*=====================================================================*/
     /* RIFE frame interpolation (optional)                                 */

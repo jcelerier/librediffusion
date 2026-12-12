@@ -194,7 +194,8 @@ JeverationPaths JeverationPaths::from_bundle(const std::string& dir)
 {
   return {dir + "/decide.engine",       dir + "/clip_text.engine",   dir + "/decoder.engine",
           dir + "/random_state.safetensors", dir + "/tokenizer.json", dir + "/vision.engine",
-          dir + "/decide_i2i.engine",   dir + "/source_decoder.engine"};
+          dir + "/decide_i2i.engine",   dir + "/source_decoder.engine",
+          dir + "/decide_fp8.engine",   dir + "/decide_i2i_fp8.engine"};
 }
 
 std::pair<std::string, std::string>
@@ -291,7 +292,9 @@ JeverationPipeline::JeverationPipeline(const JeverationPaths& p)
     decoder_->bind("codes", codes_, {1, kJevCodes});
     decoder_->bind("text_guidance", tg_, {1, kJevClipLen, kJevClipDim});
     decoder_->bind("image", image_, {1, 3, kJevImageSize, kJevImageSize});
-    load_decide_t2i();
+    // decide loads on first use, at the precision selected by then
+    if(std::error_code ec; !std::filesystem::is_regular_file(p.decide, ec))
+      throw std::runtime_error("jeveration: cannot find " + p.decide);
     bind_activations();
   }
   catch(...)
@@ -308,7 +311,7 @@ void JeverationPipeline::load_decide_t2i()
   using DT = nvinfer1::DataType;
   graph_t2i_.reset();
   decide_ = std::make_unique<JeverationEngine>(
-      paths_.decide, std::initializer_list<std::pair<const char*, DT>>{
+      fp8_ ? paths_.decide_fp8 : paths_.decide, std::initializer_list<std::pair<const char*, DT>>{
                          {"input_ids", DT::kINT32}, {"attention_mask", DT::kINT32},
                          {"state", DT::kFLOAT}, {"t", DT::kFLOAT}, {"logits", DT::kFLOAT}});
   decide_->bind("input_ids", ids_, {1, kJevPromptLen});
@@ -338,7 +341,7 @@ void JeverationPipeline::load_i2i_engines()
   src_decoder_->bind("task", task_id_, {1});
   src_decoder_->bind("image", image_, {1, 3, S, S});
   decide_i2i_ = std::make_unique<JeverationEngine>(
-      paths_.decide_i2i, std::initializer_list<std::pair<const char*, DT>>{
+      fp8_ ? paths_.decide_i2i_fp8 : paths_.decide_i2i, std::initializer_list<std::pair<const char*, DT>>{
                              {"input_ids", DT::kINT32}, {"attention_mask", DT::kINT32},
                              {"image_pos", DT::kINT32}, {"vis", DT::kBF16},
                              {"position_ids", DT::kINT32}, {"state", DT::kFLOAT},
@@ -391,6 +394,29 @@ bool JeverationPipeline::has_i2i_files() const
   std::error_code ec;
   return fs::is_regular_file(paths_.vision, ec) && fs::is_regular_file(paths_.decide_i2i, ec)
          && fs::is_regular_file(paths_.source_decoder, ec);
+}
+
+bool JeverationPipeline::has_fp8_files() const
+{
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  return fs::is_regular_file(paths_.decide_fp8, ec)
+         && (!has_i2i_files() || fs::is_regular_file(paths_.decide_i2i_fp8, ec));
+}
+
+void JeverationPipeline::set_fp8(bool on)
+{
+  if(on == fp8_)
+    return;
+  if(on && !has_fp8_files())
+    throw std::runtime_error("jeveration: this bundle has no FP8 decide engines");
+  graph_t2i_.reset();
+  graph_i2i_.reset();
+  decide_.reset();
+  decide_i2i_.reset();
+  vision_.reset();
+  src_decoder_.reset();
+  fp8_ = on;
 }
 
 void JeverationPipeline::load_i2i()

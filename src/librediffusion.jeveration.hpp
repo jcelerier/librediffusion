@@ -51,8 +51,9 @@ struct JeverationPaths
 {
   std::string decide, clip_text, decoder, random_state, tokenizer;
   std::string vision, decide_i2i, source_decoder; // image-to-image, optional
+  std::string decide_fp8, decide_i2i_fp8;          // FP8 decide engines, optional
   // decide.engine clip_text.engine decoder.engine random_state.safetensors tokenizer.json
-  // vision.engine decide_i2i.engine source_decoder.engine in dir
+  // vision.engine decide_i2i.engine source_decoder.engine decide_fp8.engine decide_i2i_fp8.engine in dir
   static JeverationPaths from_bundle(const std::string& dir);
 };
 
@@ -91,6 +92,12 @@ public:
   JeverationI2ITokens tokenize_i2i(int task, const std::string& caption, int wording) const;
 
   bool has_i2i_files() const;
+  // decide_fp8.engine, and decide_i2i_fp8.engine when the bundle has image-to-image
+  bool has_fp8_files() const;
+  // Selects the decide engines' precision; unloads them, the next load_t2i / load_i2i loads the new ones.
+  // The text-to-image decide engine is not loaded by the constructor.
+  void set_fp8(bool on);
+  bool fp8() const { return fp8_; }
   // Loads vision / decide_i2i / source_decoder (no-op when loaded); throws when the bundle lacks
   // them. Out of device memory: drops the text-to-image decide engine and retries, and vice versa.
   void load_i2i();
@@ -140,6 +147,7 @@ public:
 
 private:
   JeverationPaths paths_;
+  bool fp8_{};
   std::unique_ptr<JeverationEngine> decide_, clip_, decoder_;
   std::unique_ptr<JeverationEngine> vision_, decide_i2i_, src_decoder_;
   QwenTokenizerHandle* tok_{};

@@ -6,6 +6,7 @@
  * every frame (two prompts alternating, i.e. no per-prompt cache).
  * frames_dir (prep_fps_frames.py: {src,hed,depth}/NNNN.rgba, 512x512 RGBA): image-to-image per task,
  * a new source frame every generated frame (host source + host output, and device source + output).
+ * JEV_FP8=1 runs the FP8 decide engines.
  */
 #include "librediffusion_c.h"
 
@@ -86,10 +87,22 @@ int main(int argc, char** argv)
   auto h = librediffusion_jeveration_create(argv[1], 0);
   if(!h)
     return 2;
-  cudaMemGetInfo(&free1, &total);
-  printf("device memory used by the pipeline: %.0f MiB\n", (double)(free0 - free1) / (1 << 20));
+  const bool fp8 = std::getenv("JEV_FP8") && std::atoi(std::getenv("JEV_FP8")) != 0;
+  if(fp8)
+  {
+    if(librediffusion_jeveration_set_fp8(h, 1) != LIBREDIFFUSION_SUCCESS)
+    {
+      fprintf(stderr, "set_fp8: %s\n", librediffusion_jeveration_last_error(h));
+      return 2;
+    }
+  }
+  printf("precision: %s\n", fp8 ? "fp8" : "bf16");
   const char* prompts[2] = {"a red fox in a snowy forest, golden hour", "a futuristic city at night with neon lights"};
   std::vector<unsigned char> host((size_t)512 * 512 * 4);
+  librediffusion_jeveration_set_prompt(h, prompts[0]);
+  librediffusion_jeveration_generate(h, host.data()); // loads the decide engine
+  cudaMemGetInfo(&free1, &total);
+  printf("device memory used by the pipeline: %.0f MiB\n", (double)(free0 - free1) / (1 << 20));
   void* dev = nullptr;
   cudaMalloc(&dev, host.size());
   librediffusion_jeveration_set_seed_mode(h, 1);

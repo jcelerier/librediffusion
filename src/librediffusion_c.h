@@ -1359,7 +1359,8 @@ typedef struct librediffusion_jeveration* librediffusion_jeveration_handle;
 
 /* bundle_dir holds decide.engine clip_text.engine decoder.engine random_state.safetensors
  * tokenizer.json (+ bundle.json, model_type "jeveration"), and for image-to-image vision.engine
- * decide_i2i.engine source_decoder.engine. Returns NULL on failure (librediffusion_last_create_error). */
+ * decide_i2i.engine source_decoder.engine (+ decide_fp8.engine decide_i2i_fp8.engine, see set_fp8).
+ * The decide engine loads on first use. Returns NULL on failure (librediffusion_last_create_error). */
 LIBREDIFFUSION_API librediffusion_jeveration_handle LIBREDIFFUSION_CALL
 librediffusion_jeveration_create(const char* bundle_dir, int device);
 
@@ -1424,6 +1425,20 @@ librediffusion_jeveration_get_task(librediffusion_jeveration_handle h);
 /* 1 when the bundle has the image-to-image engines. */
 LIBREDIFFUSION_API int LIBREDIFFUSION_CALL
 librediffusion_jeveration_has_image_to_image(librediffusion_jeveration_handle h);
+
+/* Precision of the decision engines (default 0: bf16). 1 runs decide_fp8.engine /
+ * decide_i2i_fp8.engine (FP8 weights and activations, faster, slightly different samples); switching
+ * reloads the current task's decide engine. LIBREDIFFUSION_ERROR_FILE_NOT_FOUND when the bundle has no
+ * FP8 engines (librediffusion_jeveration_has_fp8). */
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_set_fp8(librediffusion_jeveration_handle h, int enabled);
+
+LIBREDIFFUSION_API int LIBREDIFFUSION_CALL
+librediffusion_jeveration_get_fp8(librediffusion_jeveration_handle h);
+
+/* 1 when the bundle has the FP8 decide engines (both, when it has image-to-image). */
+LIBREDIFFUSION_API int LIBREDIFFUSION_CALL
+librediffusion_jeveration_has_fp8(librediffusion_jeveration_handle h);
 
 /* The image-to-image source: RGBA uint8 of any size, tightly packed [height*width*4] (alpha
  * ignored). The library fits it to 512x512 (shorter side to 512 with an antialiased bicubic filter,

@@ -8,16 +8,26 @@
  * image-to-image engines.
  *
  * Usage: jeveration_i2i_harness <bundle_dir> <golden_i2i_dir> <out_dir> [t2i_only_bundle_dir]
+ * JEV_FP8=1 runs the FP8 decide engines (their own, looser decide gate).
  */
 // decide on the golden prefix: same KL gate as text-to-image
 #ifndef JEV_DECIDE_MAX_KL
 #define JEV_DECIDE_MAX_KL 0.05
+#endif
+// FP8 decide_i2i: measured 5e-3..1.6e-1 nats (style tasks highest), cos >= 0.9982
+#ifndef JEV_FP8_DECIDE_MAX_KL
+#define JEV_FP8_DECIDE_MAX_KL 0.3
+#endif
+#ifndef JEV_FP8_DECIDE_MIN_COS
+#define JEV_FP8_DECIDE_MIN_COS 0.997
 #endif
 #include "librediffusion_c.h"
 #include "npy.hpp"
 #include "png_min.hpp"
 
 #include <cuda_runtime.h>
+
+#include <cstdlib>
 
 #include <algorithm>
 #include <cmath>
@@ -192,6 +202,18 @@ int main(int argc, char** argv)
     return ok ? "PASS" : "FAIL";
   };
   printf("has image-to-image engines: %d\n", librediffusion_jeveration_has_image_to_image(h));
+  const bool fp8 = std::getenv("JEV_FP8") && std::atoi(std::getenv("JEV_FP8")) != 0;
+  const double max_kl = fp8 ? JEV_FP8_DECIDE_MAX_KL : JEV_DECIDE_MAX_KL;
+  const double min_cos = fp8 ? JEV_FP8_DECIDE_MIN_COS : 0.9995;
+  auto precision = [&](librediffusion_jeveration_handle x) {
+    return !fp8 || (x && librediffusion_jeveration_set_fp8(x, 1) == LIBREDIFFUSION_SUCCESS);
+  };
+  printf("precision: %s (bundle has fp8: %d)\n", fp8 ? "fp8" : "bf16", librediffusion_jeveration_has_fp8(h));
+  if(!precision(h))
+  {
+    fprintf(stderr, "set_fp8: %s\n", librediffusion_jeveration_last_error(h));
+    return 2;
+  }
 
   // 1. tokens and prefix layout
   printf("== tokenize_i2i\n");
@@ -313,7 +335,7 @@ int main(int argc, char** argv)
       const double cr = cosine(lg.data(), l_ref.data.data(), lg.size());
       printf("[decide_i2i] vs py-trt cos %.9f bitwise %s | vs ref cos %.7f KL %.2e %s\n",
              cosine(lg.data(), l_trt.data.data(), lg.size()), bit ? "yes" : "no", cr, kl,
-             gate(kl <= JEV_DECIDE_MAX_KL && cr >= 0.9995));
+             gate(kl <= max_kl && cr >= min_cos));
       // the whole chain from the source: C++ visual tokens into decide (informational: the reference's
       // own bf16-vs-fp32 vision noise moves these logits by a similar amount)
       std::vector<float> lc((size_t)C * V);
@@ -393,6 +415,7 @@ int main(int argc, char** argv)
   {
     std::vector<unsigned char> t0((size_t)S * S * 4), t1(t0.size()), x(t0.size()), y(t0.size());
     auto h2 = librediffusion_jeveration_create(B.c_str(), 0);
+    gate(precision(h2));
     librediffusion_jeveration_set_prompt(h2, "a red fox in a snowy forest, golden hour");
     librediffusion_jeveration_set_seed(h2, 3);
     const bool g0 = librediffusion_jeveration_generate(h2, t0.data()) == LIBREDIFFUSION_SUCCESS;
@@ -442,16 +465,17 @@ int main(int argc, char** argv)
   {
     librediffusion_engine_cache_clear(); // the engines of the destroyed handles
     auto h4 = librediffusion_jeveration_create(B.c_str(), 0);
+    gate(precision(h4));
+    std::vector<unsigned char> t0((size_t)S * S * 4), t1(t0.size()), x(t0.size());
+    librediffusion_jeveration_set_prompt(h4, "a red fox in a snowy forest, golden hour");
+    librediffusion_jeveration_set_seed(h4, 3);
+    const bool a0 = librediffusion_jeveration_generate(h4, t0.data()) == LIBREDIFFUSION_SUCCESS; // loads decide
     size_t free0 = 0, total = 0;
     cudaMemGetInfo(&free0, &total);
     const size_t keep = (size_t)8 << 30;
     void* ballast = nullptr;
     if(free0 > keep)
       cudaMalloc(&ballast, free0 - keep);
-    std::vector<unsigned char> t0((size_t)S * S * 4), t1(t0.size()), x(t0.size());
-    librediffusion_jeveration_set_prompt(h4, "a red fox in a snowy forest, golden hour");
-    librediffusion_jeveration_set_seed(h4, 3);
-    const bool a0 = librediffusion_jeveration_generate(h4, t0.data()) == LIBREDIFFUSION_SUCCESS;
     auto src = read_bin(rows[0].string() + "/source_rgba.bin");
     const auto e1 = librediffusion_jeveration_set_task(h4, 1, 0);
     librediffusion_jeveration_set_source(h4, src.data(), S, S);
@@ -482,6 +506,9 @@ int main(int argc, char** argv)
            h3 ? librediffusion_jeveration_last_error(h3) : "", gate(ok && e == LIBREDIFFUSION_ERROR_FILE_NOT_FOUND));
     const bool still = h3 && librediffusion_jeveration_generate(h3, x.data()) == LIBREDIFFUSION_SUCCESS;
     printf("[t2i-only] text-to-image still generates %s\n", gate(still));
+    const auto ef = h3 ? librediffusion_jeveration_set_fp8(h3, 1) : LIBREDIFFUSION_ERROR_INTERNAL;
+    printf("[t2i-only] set_fp8 without FP8 engines -> %d %s\n", (int)ef,
+           gate(ef == LIBREDIFFUSION_ERROR_FILE_NOT_FOUND && librediffusion_jeveration_get_fp8(h3) == 0));
     librediffusion_jeveration_destroy(h3);
   }
 

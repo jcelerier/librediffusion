@@ -5,10 +5,18 @@
  * Gumbel sampler on fixed noise, random-state statistics, decoder on golden codes, end-to-end PNGs.
  *
  * Usage: jeveration_harness <bundle_dir> <golden_dir> <out_dir>
+ * JEV_FP8=1 runs the FP8 decide engine (its own, looser decide gate).
  */
 // Rebuilt decide engines land at 1.3e-3..3e-2 nats (visually identical); a broken one is far above.
 #ifndef JEV_DECIDE_MAX_KL
 #define JEV_DECIDE_MAX_KL 0.05
+#endif
+// FP8 decide: measured 4e-3..2.2e-2 nats, cos >= 0.99984
+#ifndef JEV_FP8_DECIDE_MAX_KL
+#define JEV_FP8_DECIDE_MAX_KL 0.1
+#endif
+#ifndef JEV_FP8_DECIDE_MIN_COS
+#define JEV_FP8_DECIDE_MIN_COS 0.9995
 #endif
 #include "librediffusion_c.h"
 #include "npy.hpp"
@@ -18,6 +26,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -126,6 +135,15 @@ int main(int argc, char** argv)
     all = all && ok;
     return ok ? "PASS" : "FAIL";
   };
+  const bool fp8 = std::getenv("JEV_FP8") && std::atoi(std::getenv("JEV_FP8")) != 0;
+  const double max_kl = fp8 ? JEV_FP8_DECIDE_MAX_KL : JEV_DECIDE_MAX_KL;
+  const double min_cos = fp8 ? JEV_FP8_DECIDE_MIN_COS : 0.9998;
+  printf("precision: %s (bundle has fp8: %d)\n", fp8 ? "fp8" : "bf16", librediffusion_jeveration_has_fp8(h));
+  if(fp8 && librediffusion_jeveration_set_fp8(h, 1) != LIBREDIFFUSION_SUCCESS)
+  {
+    fprintf(stderr, "set_fp8: %s\n", librediffusion_jeveration_last_error(h));
+    return 2;
+  }
 
   // 1. tokenizers
   printf("== tokenizers\n");
@@ -217,7 +235,7 @@ int main(int argc, char** argv)
       printf("[decide] vs py-trt cos %.9f max %.3g argmax %.1f%% bitwise %s | vs ref cos %.7f max %.3g argmax %.1f%% "
              "KL %.2e %s\n",
              st.cos, st.max_abs, at, bit ? "yes" : "no", sr.cos, sr.max_abs, ar, kl,
-             gate(kl <= JEV_DECIDE_MAX_KL && sr.cos >= 0.9998));
+             gate(kl <= max_kl && sr.cos >= min_cos));
     }
 
     // 4. sampler on fixed noise (python logits)
@@ -384,6 +402,28 @@ int main(int argc, char** argv)
              fixed ? "yes" : "no", graph_eq ? "yes" : "no", advances ? "yes" : "no",
              gate(fixed && graph_eq && advances));
     }
+  }
+
+  // precision switching on one handle: bf16 -> fp8 -> bf16 gives the bf16 image back
+  if(librediffusion_jeveration_has_fp8(h))
+  {
+    printf("\n== precision switching\n");
+    std::vector<unsigned char> a((size_t)S * S * 4), b(a.size()), c(a.size());
+    librediffusion_jeveration_set_prompt(h, "a red fox in a snowy forest, golden hour");
+    librediffusion_jeveration_set_seed(h, 0);
+    librediffusion_jeveration_set_seed_mode(h, 0);
+    librediffusion_jeveration_set_cuda_graph(h, 1);
+    const bool s0 = librediffusion_jeveration_set_fp8(h, 0) == LIBREDIFFUSION_SUCCESS;
+    const bool g0 = librediffusion_jeveration_generate(h, a.data()) == LIBREDIFFUSION_SUCCESS;
+    const bool s1 = librediffusion_jeveration_set_fp8(h, 1) == LIBREDIFFUSION_SUCCESS
+                    && librediffusion_jeveration_get_fp8(h) == 1;
+    const bool g1 = librediffusion_jeveration_generate(h, b.data()) == LIBREDIFFUSION_SUCCESS;
+    const bool s2 = librediffusion_jeveration_set_fp8(h, 0) == LIBREDIFFUSION_SUCCESS
+                    && librediffusion_jeveration_get_fp8(h) == 0;
+    const bool g2 = librediffusion_jeveration_generate(h, c.data()) == LIBREDIFFUSION_SUCCESS;
+    printf("[precision] bf16 -> fp8 -> bf16: fp8 differs %s, bf16 image back %s %s\n", a != b ? "yes" : "no",
+           a == c ? "yes" : "no", gate(s0 && g0 && s1 && g1 && s2 && g2 && a != b && a == c));
+    librediffusion_jeveration_set_fp8(h, fp8);
   }
 
   librediffusion_jeveration_destroy(h);
