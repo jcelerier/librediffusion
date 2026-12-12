@@ -208,6 +208,24 @@ public:
   LIBREDIFFUSION_SYMBOL_DEF(librediffusion, flux3_set_seed);
   LIBREDIFFUSION_SYMBOL_DEF(librediffusion, flux3_generate);
 
+  /* Jeveration (optional: absent from older .so builds) */
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_create);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_destroy);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_last_error);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_set_prompt);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_set_seed);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_set_seed_mode);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_set_temperature);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_set_cuda_graph);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_dims);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_generate);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_generate_dev);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_set_task);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_get_task);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_has_image_to_image);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_set_source);
+  LIBREDIFFUSION_SYMBOL_DEF(librediffusion, jeveration_set_source_dev);
+
   /*=========================================================================*/
   /* RIFE frame interpolation (optional, model-agnostic)                     */
   /*=========================================================================*/
@@ -520,6 +538,24 @@ private:
     LIBREDIFFUSION_SYMBOL_INIT(librediffusion, flux3_set_times);
     LIBREDIFFUSION_SYMBOL_INIT(librediffusion, flux3_set_seed);
     LIBREDIFFUSION_SYMBOL_INIT(librediffusion, flux3_generate);
+
+    /* Jeveration (optional) */
+    jeveration_create = m_library.symbol<decltype(jeveration_create)>("librediffusion_jeveration_create");
+    jeveration_destroy = m_library.symbol<decltype(jeveration_destroy)>("librediffusion_jeveration_destroy");
+    jeveration_last_error = m_library.symbol<decltype(jeveration_last_error)>("librediffusion_jeveration_last_error");
+    jeveration_set_prompt = m_library.symbol<decltype(jeveration_set_prompt)>("librediffusion_jeveration_set_prompt");
+    jeveration_set_seed = m_library.symbol<decltype(jeveration_set_seed)>("librediffusion_jeveration_set_seed");
+    jeveration_set_seed_mode = m_library.symbol<decltype(jeveration_set_seed_mode)>("librediffusion_jeveration_set_seed_mode");
+    jeveration_set_temperature = m_library.symbol<decltype(jeveration_set_temperature)>("librediffusion_jeveration_set_temperature");
+    jeveration_set_cuda_graph = m_library.symbol<decltype(jeveration_set_cuda_graph)>("librediffusion_jeveration_set_cuda_graph");
+    jeveration_dims = m_library.symbol<decltype(jeveration_dims)>("librediffusion_jeveration_dims");
+    jeveration_generate = m_library.symbol<decltype(jeveration_generate)>("librediffusion_jeveration_generate");
+    jeveration_generate_dev = m_library.symbol<decltype(jeveration_generate_dev)>("librediffusion_jeveration_generate_dev");
+    jeveration_set_task = m_library.symbol<decltype(jeveration_set_task)>("librediffusion_jeveration_set_task");
+    jeveration_get_task = m_library.symbol<decltype(jeveration_get_task)>("librediffusion_jeveration_get_task");
+    jeveration_has_image_to_image = m_library.symbol<decltype(jeveration_has_image_to_image)>("librediffusion_jeveration_has_image_to_image");
+    jeveration_set_source = m_library.symbol<decltype(jeveration_set_source)>("librediffusion_jeveration_set_source");
+    jeveration_set_source_dev = m_library.symbol<decltype(jeveration_set_source_dev)>("librediffusion_jeveration_set_source_dev");
 
     /*=====================================================================*/
     /* RIFE frame interpolation (optional)                                 */

@@ -168,6 +168,31 @@ void launch_klein_ref_ids(void* out, int Th, int Tw, float t_offset, void* strea
 // FLUX.3: x(fp32) += bf16(dt*v); xb = bf16(x)
 void launch_flux3_euler(void* x, void* xb, const void* v, float dt, long N, void* stream_ptr);
 
+// ===== Jeveration =====
+// Per-frame values in device memory, so a captured graph reads the current ones.
+struct JeverationParams
+{
+  unsigned long long seed;
+  float temperature; // <= 0: argmax
+};
+// state [128,64], t [1] from mask_emb [64], codebook_std [8192,64]
+void launch_jeveration_random_state(
+    const float* mask_emb, const float* codebook_std, const JeverationParams* params, float rho,
+    float sigma, float* state, float* t, void* stream);
+// logits [128,8192] -> codes [128]; uniform [128,8192] or null (PCG noise from params->seed)
+void launch_jeveration_gumbel(
+    const float* logits, const float* uniform, const JeverationParams* params, int* codes,
+    void* stream);
+// fp32 CHW [3,H,W] -> RGBA8 [H,W,4], clamped to [0,1]
+void launch_jeveration_to_rgba(const float* image, unsigned char* rgba, int H, int W, void* stream);
+// RGBA8 [H,W,4] (row pitch in bytes) -> RGBA8 [S,S,4]: shorter side to S (antialiased bicubic), centre
+// crop, as images.load_square; a copy when H == W == S
+void launch_jeveration_fit_source(
+    const unsigned char* rgba, int W, int H, size_t pitch, unsigned char* out, int S, void* stream);
+// RGBA8 [HW] -> fp32 CHW [3,HW] = u8 / 255; BT.601 luma (images.to_gray) when *decoder_task == 3
+void launch_jeveration_source_to_unit(
+    const unsigned char* rgba, const int* decoder_task, float* out, int HW, void* stream);
+
 // ===== RIFE (IFNet) frame-interpolation helpers (fp16, model-agnostic) =====
 // RGBA uint8 NHWC [H,W,4] <-> RGB fp16 CHW [3,H,W] in [0,1] (RIFE's I/O domain).
 void launch_rife_rgba_to_chw01(const void* rgba, void* chw, int H, int W, void* stream_ptr);
