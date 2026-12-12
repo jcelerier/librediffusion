@@ -23,6 +23,7 @@ concurrency:
 
 env:
   TRT_LINUX_URL: https://developer.nvidia.com/downloads/compute/machine-learning/tensorrt/11.0.0/tars/TensorRT-Enterprise-11.0.0.114-Linux-x86_64-cuda-13.2-Release-external.tar.zst
+  CUDA_WINDOWS_VERSION: '13.5.1'
   TRT_WINDOWS_URL: https://developer.nvidia.com/downloads/compute/machine-learning/tensorrt/11.0.0/zip/TensorRT-Enterprise-11.0.0.114-Windows-amd64-cuda-13.2-Release-external.zip
   BOOST_VERSION: 1.86.0
 
@@ -103,12 +104,20 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install CUDA toolkit (latest)
-        uses: Jimver/cuda-toolkit@v0.2.35
-        with:
-          cuda: '13.2.0'
-          method: network
-          use-github-cache: false
+      # NVIDIA's installer: Jimver/cuda-toolkit stops at 13.3.1
+      - name: Install CUDA toolkit
+        shell: pwsh
+        run: |
+          $v = "$env:CUDA_WINDOWS_VERSION"
+          $mm = ($v -split '\.')[0..1] -join '.'
+          Invoke-WebRequest "https://developer.download.nvidia.com/compute/cuda/$v/network_installers/cuda_${v}_windows_x86_64_network.exe" -OutFile "$env:RUNNER_TEMP\cuda.exe"
+          $p = Start-Process "$env:RUNNER_TEMP\cuda.exe" -ArgumentList "-s" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA installer exited with $($p.ExitCode)" }
+          $cuda = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$mm"
+          "CUDA_PATH=$cuda"  | Out-File $env:GITHUB_ENV -Append
+          "$cuda\bin"        | Out-File $env:GITHUB_PATH -Append
+          "$cuda\bin\x64"    | Out-File $env:GITHUB_PATH -Append
+          & "$cuda\bin\nvcc.exe" --version
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
