@@ -131,6 +131,7 @@ add_library(librediffusion_cuda STATIC
     src/kernels.cu
     src/kernels_klein.cu
     src/kernels_rife.cu
+    src/kernels_jeveration.cu
     src/nchw.cu
 )
 target_compile_options(librediffusion_cuda PRIVATE  -allow-unsupported-compiler)
@@ -168,6 +169,9 @@ add_library(librediffusion SHARED
     src/librediffusion_c.rife.cpp
     src/librediffusion_c.flux2.cpp
     src/librediffusion_c.flux3.cpp
+    src/librediffusion.jeveration.cpp
+    src/librediffusion.jeveration.hpp
+    src/librediffusion_c.jeveration.cpp
     src/librediffusion.img2img_turbo.cpp
     src/librediffusion.img2img_turbo.hpp
     src/librediffusion_c.img2img_turbo.cpp

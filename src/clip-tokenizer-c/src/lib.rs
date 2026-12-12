@@ -503,6 +503,85 @@ pub extern "C" fn qwen_tokenizer_free() {
     *guard = None;
 }
 
+// Independent Qwen-family tokenizer instances (any tokenizer.json, no chat template), for models whose
+// vocabulary differs from the global klein one above.
+pub struct QwenTokenizerHandle {
+    tok: HfTokenizer,
+}
+
+/// Load a tokenizer.json into a new handle. NULL on failure.
+#[no_mangle]
+pub extern "C" fn qwen_tokenizer_open(tokenizer_json_path: *const c_char) -> *mut QwenTokenizerHandle {
+    if tokenizer_json_path.is_null() {
+        return std::ptr::null_mut();
+    }
+    let path = match unsafe { CStr::from_ptr(tokenizer_json_path) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    match HfTokenizer::from_file(path) {
+        Ok(tok) => Box::into_raw(Box::new(QwenTokenizerHandle { tok })),
+        Err(e) => {
+            eprintln!("qwen_tokenizer_open: {}", e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Tokenize text without special-token insertion (add_special_tokens=False). Writes at most max_len ids;
+/// returns the full token count, or -1 on error.
+#[no_mangle]
+pub extern "C" fn qwen_tokenizer_encode_plain(
+    h: *const QwenTokenizerHandle,
+    text: *const c_char,
+    max_len: c_int,
+    out_ids: *mut i32,
+) -> c_int {
+    if h.is_null() || text.is_null() || (max_len > 0 && out_ids.is_null()) {
+        return -1;
+    }
+    let text = match unsafe { CStr::from_ptr(text) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return -1,
+    };
+    let h = unsafe { &*h };
+    let ids = match h.tok.encode(text, false) {
+        Ok(e) => e.get_ids().to_vec(),
+        Err(e) => {
+            eprintln!("qwen_tokenizer_encode_plain: {}", e);
+            return -1;
+        }
+    };
+    let n = ids.len().min(max_len.max(0) as usize);
+    for i in 0..n {
+        unsafe { *out_ids.add(i) = ids[i] as i32 };
+    }
+    ids.len() as c_int
+}
+
+/// Id of a token string (e.g. "<|endoftext|>"), or -1.
+#[no_mangle]
+pub extern "C" fn qwen_tokenizer_token_id(h: *const QwenTokenizerHandle, token: *const c_char) -> c_int {
+    if h.is_null() || token.is_null() {
+        return -1;
+    }
+    let token = match unsafe { CStr::from_ptr(token) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return -1,
+    };
+    match unsafe { &*h }.tok.token_to_id(token) {
+        Some(v) => v as c_int,
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn qwen_tokenizer_close(h: *mut QwenTokenizerHandle) {
+    if !h.is_null() {
+        drop(unsafe { Box::from_raw(h) });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

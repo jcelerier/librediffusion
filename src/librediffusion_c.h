@@ -1348,6 +1348,95 @@ LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
 librediffusion_flux3_encode_reference(
     librediffusion_flux3_handle h, const unsigned char* rgba, int th, int tw, void* cond_out);
 
+/* ===================== Jeveration text-to-image =====================
+ * One decision pass (Qwen3.5-4B backbone) samples 128 image codes from a per-frame random state;
+ * a code decoder renders them at 512x512 with the prompt's CLIP text guidance. Prompt tokens and
+ * text guidance are cached per prompt. Calls on one handle must not overlap. */
+typedef struct librediffusion_jeveration* librediffusion_jeveration_handle;
+
+/* bundle_dir holds decide.engine clip_text.engine decoder.engine random_state.safetensors
+ * tokenizer.json (+ bundle.json, model_type "jeveration"). Returns NULL on failure
+ * (librediffusion_last_create_error). */
+LIBREDIFFUSION_API librediffusion_jeveration_handle LIBREDIFFUSION_CALL
+librediffusion_jeveration_create(const char* bundle_dir, int device);
+
+LIBREDIFFUSION_API void LIBREDIFFUSION_CALL
+librediffusion_jeveration_destroy(librediffusion_jeveration_handle h);
+
+/* Message of the last failed call on h, "" after a successful one. Valid until the next call. */
+LIBREDIFFUSION_API const char* LIBREDIFFUSION_CALL
+librediffusion_jeveration_last_error(librediffusion_jeveration_handle h);
+
+/* Tokenizes and encodes the prompt (cached; no-op if unchanged). Returns the number of prompt
+ * tokens used (at most 128; 0 when unchanged), or -1. */
+LIBREDIFFUSION_API int LIBREDIFFUSION_CALL
+librediffusion_jeveration_set_prompt(librediffusion_jeveration_handle h, const char* prompt);
+
+/* Seed of the random state and the code sampling (default 1); restarts the frame sequence. */
+LIBREDIFFUSION_API void LIBREDIFFUSION_CALL
+librediffusion_jeveration_set_seed(librediffusion_jeveration_handle h, unsigned long long seed);
+
+/* advance = 0 (default): every frame uses the seed, the same prompt gives the same image.
+ * advance = 1: each generated frame moves to the next draw of the seed's sequence. */
+LIBREDIFFUSION_API void LIBREDIFFUSION_CALL
+librediffusion_jeveration_set_seed_mode(librediffusion_jeveration_handle h, int advance);
+
+/* Code sampling temperature (default 1, the reference); 0 takes the most likely code. */
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_set_temperature(librediffusion_jeveration_handle h, float temperature);
+
+/* Runs a frame as one CUDA graph (default 1). */
+LIBREDIFFUSION_API void LIBREDIFFUSION_CALL
+librediffusion_jeveration_set_cuda_graph(librediffusion_jeveration_handle h, int enabled);
+
+/* Output size (512 x 512). */
+LIBREDIFFUSION_API void LIBREDIFFUSION_CALL
+librediffusion_jeveration_dims(librediffusion_jeveration_handle h, int* H, int* W);
+
+/* One image into host RGBA uint8 [512*512*4]. Needs set_prompt. */
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_generate(librediffusion_jeveration_handle h, unsigned char* rgba_out);
+
+/* As generate, into device memory [512*512*4]; complete when the call returns. */
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_generate_dev(librediffusion_jeveration_handle h, void* rgba_dev);
+
+/* Seams for validation, host pointers. The decide/encode_text/decode seams overwrite the cached
+ * prompt: call set_prompt again before generate.
+ * tokenize: ids/mask [145] (left padded), clip_ids [77]; returns the prompt token count or -1.
+ * encode_text: clip_ids [77] -> text_guidance [77*768].
+ * random_state: state [128*64], t [1] for a frame seed.
+ * decide: ids/mask [145], state [128*64], t [1] -> logits [128*8192].
+ * sample: logits [128*8192] -> codes [128]; uniform [128*8192] in (0,1) or NULL (seeded noise).
+ * decode: codes [128], text_guidance [77*768] -> image [3*512*512] (unclamped) and/or rgba [512*512*4]. */
+LIBREDIFFUSION_API int LIBREDIFFUSION_CALL
+librediffusion_jeveration_tokenize(
+    librediffusion_jeveration_handle h, const char* prompt, int32_t* ids, int32_t* mask,
+    int32_t* clip_ids);
+
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_encode_text(
+    librediffusion_jeveration_handle h, const int32_t* clip_ids, float* text_guidance);
+
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_random_state(
+    librediffusion_jeveration_handle h, unsigned long long seed, float* state, float* t);
+
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_decide(
+    librediffusion_jeveration_handle h, const int32_t* ids, const int32_t* mask, const float* state,
+    const float* t, float* logits);
+
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_sample(
+    librediffusion_jeveration_handle h, const float* logits, const float* uniform,
+    unsigned long long seed, float temperature, int32_t* codes);
+
+LIBREDIFFUSION_API librediffusion_error_t LIBREDIFFUSION_CALL
+librediffusion_jeveration_decode(
+    librediffusion_jeveration_handle h, const int32_t* codes, const float* text_guidance,
+    float* image, unsigned char* rgba_out);
+
 /* ===================== RIFE frame interpolation (SHARED/model-agnostic) =====================
  * RIFE operates on decoded RGB frames AFTER any pipeline's decode step, so it multiplies the
  * DISPLAYED fps for ALL methods (FLUX/klein, SDXL, SD1.5, v2v) equally. It is fully OPTIONAL:
