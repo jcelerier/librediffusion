@@ -40,6 +40,28 @@ inline std::optional<double> bundle_number(const std::string& bundle_dir, std::s
   return v;
 }
 
+// A top-level string from <bundle_dir>/bundle.json (no escape handling), or nullopt.
+inline std::optional<std::string> bundle_string(const std::string& bundle_dir, std::string_view key)
+{
+  std::ifstream f{bundle_dir + "/bundle.json", std::ios::binary};
+  if(!f)
+    return std::nullopt;
+  const std::string text{std::istreambuf_iterator<char>{f}, std::istreambuf_iterator<char>{}};
+  const auto k = text.find("\"" + std::string{key} + "\"");
+  if(k == std::string::npos)
+    return std::nullopt;
+  const auto colon = text.find(':', k);
+  if(colon == std::string::npos)
+    return std::nullopt;
+  const auto open = text.find_first_not_of(" \t\r\n", colon + 1);
+  if(open == std::string::npos || text[open] != '"')
+    return std::nullopt;
+  const auto close = text.find('"', open + 1);
+  if(close == std::string::npos)
+    return std::nullopt;
+  return text.substr(open + 1, close - open - 1);
+}
+
 // Cross-attention width declared by the manifest, or 0 when there is no usable one. The SD1.5 family
 // is not one width (SD1.5 is 768, SD2.1 is 1024) and nothing else on the host side tells them apart.
 inline int bundle_embedding_dim(const std::string& bundle_dir)

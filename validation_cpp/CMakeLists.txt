@@ -179,3 +179,14 @@ set_target_properties(flux3_harness PROPERTIES
   BUILD_RPATH "${_rpaths}"
   INSTALL_RPATH "${_rpaths}"
 )
+
+# Jeveration text-to-image: seams vs the Python goldens, and sustained fps.
+foreach(_t jeveration_harness jeveration_fps_harness)
+  add_executable(${_t} ${_t}.cpp)
+  target_include_directories(${_t} PRIVATE
+    ${LRD_SRC_DIR} ${CMAKE_CURRENT_SOURCE_DIR}
+    /usr/local/cuda-13.3/targets/x86_64-linux/include)
+  target_link_directories(${_t} PRIVATE ${TENSORRT_LIB_DIR} ${CUDA_LIB_DIR})
+  target_link_libraries(${_t} PRIVATE ${LRD_LIB} cudart)
+  set_target_properties(${_t} PROPERTIES BUILD_RPATH "${_rpaths}" INSTALL_RPATH "${_rpaths}")
+endforeach()

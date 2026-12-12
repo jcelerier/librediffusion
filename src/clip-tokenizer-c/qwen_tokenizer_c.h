@@ -35,6 +35,21 @@ int qwen_tokenizer_encode_chat_nothink(
 /* Free the tokenizer (idempotent). */
 void qwen_tokenizer_free(void);
 
+/* Independent tokenizer instances (any Qwen-family tokenizer.json, no chat template). */
+typedef struct QwenTokenizerHandle qwen_tokenizer_handle;
+
+/* NULL on failure. */
+qwen_tokenizer_handle* qwen_tokenizer_open(const char* tokenizer_json_path);
+
+/* add_special_tokens=False encoding. Writes at most max_len ids; returns the full token count, or -1. */
+int qwen_tokenizer_encode_plain(
+    const qwen_tokenizer_handle* h, const char* text, int max_len, int32_t* out_ids);
+
+/* Id of a token string, or -1. */
+int qwen_tokenizer_token_id(const qwen_tokenizer_handle* h, const char* token);
+
+void qwen_tokenizer_close(qwen_tokenizer_handle* h);
+
 #ifdef __cplusplus
 }
 #endif
