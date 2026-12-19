@@ -67,6 +67,18 @@ inline std::wstring get_path_variable()
   return cur;
 }
 
+inline bool is_executable_folder(const std::wstring& folder)
+{
+  std::wstring exe(32768, L'\0');
+  exe.resize(GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size()));
+  const auto slash = exe.find_last_of(L"\\/");
+  if (slash == std::wstring::npos)
+    return false;
+  exe.resize(slash);
+  return CompareStringOrdinal(exe.data(), (int)exe.size(), folder.data(), (int)folder.size(), TRUE)
+         == CSTR_EQUAL;
+}
+
 inline bool path_variable_contains(const std::wstring& path, std::wstring dir)
 {
   CharLowerBuffW(dir.data(), (DWORD)dir.size());
@@ -222,7 +234,11 @@ private:
 
     const std::wstring folder = w.substr(0, slash);
     const std::wstring previous_path = detail::get_path_variable();
-    const bool add_to_path = !detail::path_variable_contains(previous_path, folder);
+    // Not when the runtime sits next to the executable (ossia score): that folder is
+    // already the first one Windows searches, and leaving PATH alone keeps the child
+    // processes (the engine builder's Python) from inheriting it.
+    const bool add_to_path = !detail::is_executable_folder(folder)
+                             && !detail::path_variable_contains(previous_path, folder);
     if (add_to_path)
       SetEnvironmentVariableW(
           L"PATH",
